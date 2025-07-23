@@ -8,7 +8,8 @@
 
 1. Убедитесь, что у вас установлены [Docker](https://www.docker.com/) и [Docker Compose](https://docs.docker.com/compose/).
 2. Клонируйте репозиторий и перейдите в папку проекта.
-3. Соберите и запустите сервисы:
+3. Создать сеть: docker network create service-network (требуется запустить только один раз)
+4. Соберите и запустите сервисы:
 
 ```bash
 docker-compose -f docker-compose.dev.yml up --build
