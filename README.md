@@ -1,4 +1,4 @@
-# cex_arbi_test_task
+# ARBHUB-Orderbook
 
 ## Описание
 
@@ -11,7 +11,7 @@
 3. Соберите и запустите сервисы:
 
 ```bash
-docker-compose up --build
+docker-compose -f docker-compose.dev.yml up --build
 ```
 
 4. Приложение будет доступно на [http://localhost:8080](http://localhost:8080)

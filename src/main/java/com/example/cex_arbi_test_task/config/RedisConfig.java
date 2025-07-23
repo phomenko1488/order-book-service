@@ -8,8 +8,11 @@ import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.serializer.GenericJackson2JsonRedisSerializer;
 import org.springframework.data.redis.serializer.StringRedisSerializer;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
+import lombok.extern.slf4j.Slf4j;
 
 @Configuration
+@Slf4j
 public class RedisConfig {
 
     @Value("${spring.redis.host:localhost}")
@@ -20,8 +23,17 @@ public class RedisConfig {
 
     @Bean
     public RedisConnectionFactory redisConnectionFactory() {
-        // Настройка подключения к Redis (использует значения из application.properties или переменных окружения)
-        return new LettuceConnectionFactory(redisHost, redisPort);
+        log.info("Configuring Redis connection to {}:{}", redisHost, redisPort);
+        
+        RedisStandaloneConfiguration config = new RedisStandaloneConfiguration();
+        config.setHostName(redisHost);
+        config.setPort(redisPort);
+        
+        LettuceConnectionFactory factory = new LettuceConnectionFactory(config);
+        factory.afterPropertiesSet();
+        
+        log.info("Redis connection factory created successfully");
+        return factory;
     }
 
     @Bean
@@ -34,6 +46,8 @@ public class RedisConfig {
         template.setHashKeySerializer(new StringRedisSerializer());
         template.setHashValueSerializer(new GenericJackson2JsonRedisSerializer());
         template.afterPropertiesSet();
+        
+        log.info("Redis template configured successfully");
         return template;
     }
 }
