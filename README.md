@@ -12,8 +12,9 @@
 4. Соберите и запустите сервисы:
 
 ```bash
-docker-compose -f docker-compose.dev.yml up --build
+docker-compose -f docker-compose.dev.yml up --build -d
 ```
+
 
 4. Приложение будет доступно на [http://localhost:8080](http://localhost:8080)
 
