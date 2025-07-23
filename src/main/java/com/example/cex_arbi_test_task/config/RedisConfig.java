@@ -7,14 +7,21 @@ import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactor
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.serializer.GenericJackson2JsonRedisSerializer;
 import org.springframework.data.redis.serializer.StringRedisSerializer;
+import org.springframework.beans.factory.annotation.Value;
 
 @Configuration
 public class RedisConfig {
 
+    @Value("${spring.redis.host:localhost}")
+    private String redisHost;
+
+    @Value("${spring.redis.port:6379}")
+    private int redisPort;
+
     @Bean
     public RedisConnectionFactory redisConnectionFactory() {
-        // Настройка подключения к Redis (localhost:6379 по умолчанию)
-        return new LettuceConnectionFactory("localhost", 6379);
+        // Настройка подключения к Redis (использует значения из application.properties или переменных окружения)
+        return new LettuceConnectionFactory(redisHost, redisPort);
     }
 
     @Bean
