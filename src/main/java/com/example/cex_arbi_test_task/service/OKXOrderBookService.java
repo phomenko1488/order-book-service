@@ -12,9 +12,7 @@ import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.*;
 import java.util.stream.Collectors;
 
 /**
@@ -30,11 +28,14 @@ public class OKXOrderBookService implements ExchangeOrderBookService {
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
     private final Map<String, OrderBook> localOrderBooks = new ConcurrentHashMap<>();
+    private final Map<String, Map<Integer, ScheduledFuture>> pingSchedules = new ConcurrentHashMap<>();
     private static final int SYMBOLS_PER_STREAM = 20; // Увеличено для оптимизации
     private static final String EXCHANGE_NAME = "OKX";
     private static final String SPOT_TYPE = "SPOT";
     private static final String FUTURES_TYPE = "FUTURES";
     private static final int ORDERBOOK_DEPTH = 10;
+    private static final long PING_INTERVAL_SECONDS = 20; // OKX recommends <30 seconds
+    private static final long PONG_TIMEOUT_SECONDS = 30; // Timeout for receiving pong
 
     /**
      * Инициализирует сервис, загружая торговые пары и устанавливая WebSocket-соединения.
@@ -58,6 +59,11 @@ public class OKXOrderBookService implements ExchangeOrderBookService {
             activeSymbolsByType.put(type, symbols);
             for (int i = 0; i < symbolGroups.size(); i++) {
                 subscribeToSymbols(symbolGroups.get(i), type, i);
+                try {
+                    Thread.sleep(300);
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
             }
         });
     }
@@ -131,6 +137,10 @@ public class OKXOrderBookService implements ExchangeOrderBookService {
         try {
             Request request = new Request.Builder().url(wsUrl).build();
             WebSocketListener listener = new WebSocketListener() {
+                private final ScheduledExecutorService pingScheduler = Executors.newSingleThreadScheduledExecutor();
+                private long lastPongTime = System.currentTimeMillis();
+                private boolean pongReceived = true; // Flag to track pong reception
+
                 @Override
                 public void onOpen(WebSocket webSocket, Response response) {
                     log.info("OKX WebSocket for group {} (type: {}, symbols: {}) connected", groupId, type, symbols);
@@ -143,12 +153,43 @@ public class OKXOrderBookService implements ExchangeOrderBookService {
                     boolean sent = webSocket.send(subscribeMessage);
                     log.debug("OKX subscribe message sent for group {} (type: {}): {}", groupId, type, sent);
                     webSockets.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, webSocket);
+
+                    // Schedule ping and pong timeout check
+                    ScheduledFuture<?> pingFuture = pingScheduler.scheduleAtFixedRate(() -> {
+                        try {
+                            long currentTime = System.currentTimeMillis();
+                            // Check if pong was received within timeout
+                            if (currentTime - lastPongTime >= PONG_TIMEOUT_SECONDS * 1000 && !pongReceived) {
+                                log.warn("OKX WS for group {} (type: {}) did not receive pong, initiating reconnect", groupId, type);
+                                webSocket.close(1000, "No pong received");
+                                return;
+                            }
+                            // Send ping
+                            webSocket.send("ping");
+                            pongReceived = false; // Expect a new pong
+                            log.debug("OKX sent ping for group {} (type: {})", groupId, type);
+                        } catch (Exception e) {
+                            log.error("OKX failed to send ping for group {} (type: {}): {}", groupId, type, e.getMessage());
+                        }
+                    }, PING_INTERVAL_SECONDS, PING_INTERVAL_SECONDS, TimeUnit.SECONDS);
+                    pingSchedules.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, pingFuture);
                 }
 
                 @Override
                 public void onMessage(WebSocket webSocket, String text) {
                     try {
 //                        log.debug("OKX received WebSocket message for group {} (type: {}): {}", groupId, type, text);
+                        if (text.contains("pong")) {
+                            lastPongTime = System.currentTimeMillis();
+                            pongReceived = true;
+                            log.debug("OKX received pong for group {} (type: {})", groupId, type);
+                            return;
+                        }
+                        if (text.contains("ping")) {
+                            webSocket.send("pong");
+                            log.debug("OKX received server ping, sent pong for group {} (type: {})", groupId, type);
+                            return;
+                        }
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
                         if (message.containsKey("event") && message.get("event").equals("subscribe")) {
                             log.info("OKX subscription confirmed for group {} (type: {}): {}", groupId, type, message.get("arg"));
@@ -158,17 +199,9 @@ public class OKXOrderBookService implements ExchangeOrderBookService {
                             log.error("OKX WebSocket error for group {} (type: {}): {}", groupId, type, message.get("msg"));
                             return;
                         }
-                        if (message.containsKey("data") && message.get("data").equals("pong")) {
-                            log.debug("OKX received pong for group {} (type: {})", groupId, type);
-                            return;
-                        }
-                        if (text.equals("ping")) {
-                            webSocket.send("pong");
-//                            log.debug("OKX sent pong for group {} (type: {})", groupId, type);
-                            return;
-                        }
+
                         if (!message.containsKey("arg") || !message.containsKey("data")) {
-//                            log.debug("OKX received non-data message for group {} (type: {}): {}", groupId, type, text);
+                            log.debug("OKX received non-data message for group {} (type: {}): {}", groupId, type, text);
                             return;
                         }
                         Map<String, String> arg = (Map<String, String>) message.get("arg");
@@ -178,7 +211,7 @@ public class OKXOrderBookService implements ExchangeOrderBookService {
                         }
                         String symbol = arg.get("instId").replace("-", "");
                         if (!symbols.contains(symbol)) {
-//                            log.warn("OKX received unexpected symbol {} for group {} (type: {}), expected: {}", symbol, groupId, type, symbols);
+                            log.warn("OKX received unexpected symbol {} for group {} (type: {}), expected: {}", symbol, groupId, type, symbols);
                             return;
                         }
                         List<Map<String, Object>> dataList = (List<Map<String, Object>>) message.get("data");
@@ -189,7 +222,7 @@ public class OKXOrderBookService implements ExchangeOrderBookService {
                         boolean isSnapshot = "snapshot".equals(data.get("action"));
                         OrderBook orderBook = parseOrderBook(data, symbol, type, isSnapshot);
                         if (orderBook.getBids().isEmpty() && orderBook.getAsks().isEmpty()) {
-//                            log.debug("OKX order book for {} (type: {}, group: {}): empty bids and asks, skipping", symbol, type, groupId);
+                            log.debug("OKX order book for {} (type: {}, group: {}): empty bids and asks, skipping", symbol, type, groupId);
                             return;
                         }
 //                        log.info("OKX received order book for {} (type: {}, group: {}): {} bids, {} asks",
@@ -209,6 +242,7 @@ public class OKXOrderBookService implements ExchangeOrderBookService {
                 public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                     log.error("OKX WebSocket error for group {} (type: {}, symbols: {}): {}", groupId, type, symbols, t.getMessage(), t);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
+                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
@@ -216,12 +250,24 @@ public class OKXOrderBookService implements ExchangeOrderBookService {
                 public void onClosing(WebSocket webSocket, int code, String reason) {
                     log.warn("OKX WebSocket for group {} (type: {}, symbols: {}) closing, code: {}, reason: {}", groupId, type, symbols, code, reason);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
+                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
                 @Override
                 public void onClosed(WebSocket webSocket, int code, String reason) {
                     log.warn("OKX WebSocket for group {} (type: {}, symbols: {}) closed, code: {}, reason: {}", groupId, type, symbols, code, reason);
+                    stopPingScheduler(type, groupId);
+                }
+
+                private void stopPingScheduler(String type, int groupId) {
+                    Map<Integer, ScheduledFuture> schedules = pingSchedules.getOrDefault(type, new ConcurrentHashMap<>());
+                    ScheduledFuture<?> future = schedules.remove(groupId);
+                    if (future != null) {
+                        future.cancel(false);
+                        pingScheduler.shutdown();
+                        log.debug("OKX WS for group {} (type: {}) ping scheduler stopped", groupId, type);
+                    }
                 }
             };
             okHttpClient.newWebSocket(request, listener);

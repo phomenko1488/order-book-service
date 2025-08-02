@@ -22,6 +22,7 @@ docker-compose -f docker-compose.dev.yml up --build -d
 
 - `REDIS_HOST` — адрес Redis (по умолчанию: `redis` в docker-compose)
 - `REDIS_PORT` — порт Redis (по умолчанию: `6379`)
+- `JAVA_OPTS` — настройки JVM для ограничения памяти
 
 ## Структура docker-compose
 

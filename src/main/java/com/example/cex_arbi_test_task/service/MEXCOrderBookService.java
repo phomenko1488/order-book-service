@@ -14,7 +14,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.*;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPInputStream;
 
@@ -31,19 +31,22 @@ public class MEXCOrderBookService implements ExchangeOrderBookService {
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
     private final Map<String, OrderBook> localOrderBooks = new ConcurrentHashMap<>();
+    private final Map<String, Map<Integer, ScheduledFuture>> pingSchedules = new ConcurrentHashMap<>();
     private static final int SYMBOLS_PER_STREAM = 22;
     private static final int FUTURES_SYMBOLS_PER_STREAM = 1; // MEXC требует отдельное соединение на символ
     private static final String EXCHANGE_NAME = "MEXC";
     private static final String SPOT_TYPE = "SPOT";
     private static final String FUTURES_TYPE = "FUTURES";
     private static final int ORDERBOOK_DEPTH = 10;
+    private static final long PING_INTERVAL_SECONDS = 5; // MEXC recommends 5 seconds
+    private static final long PONG_TIMEOUT_SECONDS = 10; // Timeout for receiving pong
 
     /**
      * Инициализирует сервис, загружая торговые пары и устанавливая WebSocket-соединения.
      */
     public void init() {
         Map<String, List<String>> symbolsByType = new HashMap<>();
-//        symbolsByType.put("SPOT", getAllSupportedTokens("SPOT"));
+        symbolsByType.put("SPOT", getAllSupportedTokens("SPOT"));
         symbolsByType.put("FUTURES", getAllSupportedTokens("FUTURES"));
 
         symbolsByType.forEach((type, symbols) -> {
@@ -61,6 +64,11 @@ public class MEXCOrderBookService implements ExchangeOrderBookService {
                 activeSymbolsByType.put(type, symbols);
                 for (int i = 0; i < symbolGroups.size(); i++) {
                     subscribeToSymbols(symbolGroups.get(i), type, i);
+                    try {
+                        Thread.sleep(300);
+                    } catch (InterruptedException e) {
+                        throw new RuntimeException(e);
+                    }
                 }
             } else {
                 for (int i = 0; i < symbols.size(); i += FUTURES_SYMBOLS_PER_STREAM) {
@@ -71,6 +79,11 @@ public class MEXCOrderBookService implements ExchangeOrderBookService {
                 activeSymbolsByType.put(type, symbols);
                 for (int i = 0; i < symbolGroups.size(); i++) {
                     subscribeToSymbols(symbolGroups.get(i), type, i);
+                    try {
+                        Thread.sleep(300);
+                    } catch (InterruptedException e) {
+                        throw new RuntimeException(e);
+                    }
                     log.info("subscribed to {} {}",i,symbolGroups.get(i).get(0));
                 }
             }
@@ -125,6 +138,10 @@ public class MEXCOrderBookService implements ExchangeOrderBookService {
         try {
             Request request = new Request.Builder().url(wsUrl).build();
             WebSocketListener listener = new WebSocketListener() {
+                private final ScheduledExecutorService pingScheduler = Executors.newSingleThreadScheduledExecutor();
+                private long lastPongTime = System.currentTimeMillis();
+                private boolean pongReceived = true; // Flag to track pong reception
+
                 @Override
                 public void onOpen(WebSocket webSocket, Response response) {
                     log.info("MEXC WebSocket for group {} (type: {}, symbol: {}) connected", groupId, type, symbols.get(0));
@@ -148,6 +165,27 @@ public class MEXCOrderBookService implements ExchangeOrderBookService {
                     boolean sent = webSocket.send(subscribeMessage);
                     log.debug("MEXC subscribe message sent for group {} (type: {}): {}", groupId, type, sent);
                     webSockets.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, webSocket);
+
+                    // Schedule ping and pong timeout check
+                    ScheduledFuture<?> pingFuture = pingScheduler.scheduleAtFixedRate(() -> {
+                        try {
+                            long currentTime = System.currentTimeMillis();
+                            // Check if pong was received within timeout
+                            if (currentTime - lastPongTime >= PONG_TIMEOUT_SECONDS * 1000 && !pongReceived) {
+                                log.warn("MEXC WS for group {} (type: {}) did not receive pong, initiating reconnect", groupId, type);
+                                webSocket.close(1000, "No pong received");
+                                return;
+                            }
+                            // Send ping
+                            String pingMessage = "{\"method\":\"ping\"}";
+                            webSocket.send(pingMessage);
+                            pongReceived = false; // Expect a new pong
+                            log.debug("MEXC sent ping for group {} (type: {}): {}", groupId, type, pingMessage);
+                        } catch (Exception e) {
+                            log.error("MEXC failed to send ping for group {} (type: {}): {}", groupId, type, e.getMessage());
+                        }
+                    }, PING_INTERVAL_SECONDS, PING_INTERVAL_SECONDS, TimeUnit.SECONDS);
+                    pingSchedules.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, pingFuture);
                 }
 
                 @Override
@@ -155,13 +193,15 @@ public class MEXCOrderBookService implements ExchangeOrderBookService {
                     try {
 //                        log.debug("MEXC received WebSocket text message for group {} (type: {}): {}", groupId, type, text);
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
-                        if (message.containsKey("c") && message.get("c").equals("pong")) {
-//                            log.debug("MEXC received pong for group {} (type: {})", groupId, type);
+                        if (text.contains("pong")) {
+                            lastPongTime = System.currentTimeMillis();
+                            pongReceived = true;
+                            log.debug("MEXC received pong for group {} (type: {})", groupId, type);
                             return;
                         }
-                        if (message.containsKey("method") && message.get("method").equals("ping")) {
-                            webSocket.send(String.format("{\"channel\":\"pong\",\"data\":\"%s\"}",System.currentTimeMillis()));
-//                            log.debug("MEXC sent pong for group {} (type: {})", groupId, type);
+                        if (text.contains("ping")) {
+                            webSocket.send("{\"method\":\"pong\"}");
+                            log.debug("MEXC received server ping, sent pong for group {} (type: {})", groupId, type);
                             return;
                         }
                         String symbol;
@@ -170,7 +210,7 @@ public class MEXCOrderBookService implements ExchangeOrderBookService {
                         boolean isFull;
                         if (type.equals("SPOT")) {
                             if (!message.containsKey("c") || !message.containsKey("d") || !message.get("c").toString().startsWith("spot@public.limit.depth.v3.api@")) {
-//                                log.debug("MEXC received non-data text message for group {} (type: {}): {}", groupId, type, text);
+                                log.debug("MEXC received non-data text message for group {} (type: {}): {}", groupId, type, text);
                                 return;
                             }
                             symbol = ((String) message.get("s")).replace("_", "");
@@ -178,10 +218,10 @@ public class MEXCOrderBookService implements ExchangeOrderBookService {
                             timestamp = message.get("t").toString();
                             isFull = result.containsKey("version");
                         } else {
-//                            if (!message.containsKey("channel") || !message.containsKey("data") || !message.get("channel").equals("push.depth")) {
-//                                log.debug("MEXC received non-data text message for group {} (type: {}): {}", groupId, type, text);
-//                                return;
-//                            }
+                            if (!message.containsKey("channel") || !message.get("channel").equals("push.depth.full") || !message.containsKey("data")) {
+                                log.debug("MEXC received non-data text message for group {} (type: {}): {}", groupId, type, text);
+                                return;
+                            }
                             symbol = ((String) message.get("symbol")).replace("_", "");
                             result = (Map<String, Object>) message.get("data");
                             timestamp = message.get("ts").toString();
@@ -193,7 +233,7 @@ public class MEXCOrderBookService implements ExchangeOrderBookService {
 //                        }
                         OrderBook orderBook = parseOrderBook(result, symbol, type, timestamp, isFull);
                         if (orderBook.getBids().isEmpty() && orderBook.getAsks().isEmpty()) {
-//                            log.debug("MEXC order book for {} (type: {}, group: {}): empty bids and asks, skipping", symbol, type, groupId);
+                            log.debug("MEXC order book for {} (type: {}, group: {}): empty bids and asks, skipping", symbol, type, groupId);
                             return;
                         }
 //                        log.info("MEXC received order book for {} (type: {}, group: {}): {} bids, {} asks",
@@ -218,6 +258,7 @@ public class MEXCOrderBookService implements ExchangeOrderBookService {
                 public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                     log.error("MEXC WebSocket error for group {} (type: {}): {}", groupId, type, t.getMessage(), t);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
+                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
@@ -225,12 +266,24 @@ public class MEXCOrderBookService implements ExchangeOrderBookService {
                 public void onClosing(WebSocket webSocket, int code, String reason) {
                     log.warn("MEXC WebSocket for group {} (type: {}) closing, code: {}, reason: {}", groupId, type, code, reason);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
+                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
                 @Override
                 public void onClosed(WebSocket webSocket, int code, String reason) {
                     log.warn("MEXC WebSocket for group {} (type: {}) closed, code: {}, reason: {}", groupId, type, code, reason);
+                    stopPingScheduler(type, groupId);
+                }
+
+                private void stopPingScheduler(String type, int groupId) {
+                    Map<Integer, ScheduledFuture> schedules = pingSchedules.getOrDefault(type, new ConcurrentHashMap<>());
+                    ScheduledFuture<?> future = schedules.remove(groupId);
+                    if (future != null) {
+                        future.cancel(false);
+                        pingScheduler.shutdown();
+                        log.debug("MEXC WS for group {} (type: {}) ping scheduler stopped", groupId, type);
+                    }
                 }
             };
             okHttpClient.newWebSocket(request, listener);

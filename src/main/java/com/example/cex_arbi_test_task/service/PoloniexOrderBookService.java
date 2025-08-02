@@ -14,8 +14,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.*;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPInputStream;
 
@@ -32,18 +31,21 @@ public class PoloniexOrderBookService implements ExchangeOrderBookService {
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
     private final Map<String, OrderBook> localOrderBooks = new ConcurrentHashMap<>();
+    private final Map<String, Map<Integer, ScheduledFuture>> pingSchedules = new ConcurrentHashMap<>();
     private static final int SYMBOLS_PER_STREAM = 20; // Увеличено для оптимизации
     private static final String EXCHANGE_NAME = "POLONIEX";
     private static final String SPOT_TYPE = "SPOT";
     private static final String FUTURES_TYPE = "FUTURES";
     private static final int ORDERBOOK_DEPTH = 10;
+    private static final long PING_INTERVAL_SECONDS = 20; // Poloniex recommends <30 seconds
+    private static final long MESSAGE_TIMEOUT_SECONDS = 30; // Timeout for receiving any message
 
     /**
      * Инициализирует сервис, загружая торговые пары и устанавливая WebSocket-соединения.
      */
     public void init() {
         Map<String, List<String>> symbolsByType = new HashMap<>();
-//        symbolsByType.put("SPOT", getAllSupportedTokens("SPOT"));
+        symbolsByType.put("SPOT", getAllSupportedTokens("SPOT"));
         symbolsByType.put("FUTURES", getAllSupportedTokens("FUTURES"));
 
         symbolsByType.forEach((type, symbols) -> {
@@ -60,6 +62,11 @@ public class PoloniexOrderBookService implements ExchangeOrderBookService {
             activeSymbolsByType.put(type, symbols);
             for (int i = 0; i < symbolGroups.size(); i++) {
                 subscribeToSymbols(symbolGroups.get(i), type, i);
+                try {
+                    Thread.sleep(300);
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
             }
         });
     }
@@ -133,6 +140,10 @@ public class PoloniexOrderBookService implements ExchangeOrderBookService {
         try {
             Request request = new Request.Builder().url(wsUrl).build();
             WebSocketListener listener = new WebSocketListener() {
+                private final ScheduledExecutorService pingScheduler = Executors.newSingleThreadScheduledExecutor();
+                private long lastMessageTime = System.currentTimeMillis();
+                private boolean messageReceived = true; // Flag to track message reception
+
                 @Override
                 public void onOpen(WebSocket webSocket, Response response) {
                     log.info("Poloniex WebSocket for group {} (type: {}, symbols: {}) connected", groupId, type, symbols);
@@ -149,12 +160,35 @@ public class PoloniexOrderBookService implements ExchangeOrderBookService {
                     boolean sent = webSocket.send(subscribeMessage);
                     log.debug("Poloniex subscribe message sent for group {} (type: {}): {}", groupId, type, sent);
                     webSockets.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, webSocket);
+
+                    // Schedule ping and message timeout check
+                    ScheduledFuture<?> pingFuture = pingScheduler.scheduleAtFixedRate(() -> {
+                        try {
+                            long currentTime = System.currentTimeMillis();
+                            // Check if any message was received within timeout
+                            if (currentTime - lastMessageTime >= MESSAGE_TIMEOUT_SECONDS * 1000 && !messageReceived) {
+                                log.warn("Poloniex WS for group {} (type: {}) did not receive any message, initiating reconnect", groupId, type);
+                                webSocket.close(1000, "No messages received");
+                                return;
+                            }
+                            // Send ping
+                            webSocket.send("ping");
+                            messageReceived = false; // Expect a server ping or data message
+                            log.debug("Poloniex sent ping for group {} (type: {})", groupId, type);
+                        } catch (Exception e) {
+                            log.error("Poloniex failed to send ping for group {} (type: {}): {}", groupId, type, e.getMessage());
+                        }
+                    }, PING_INTERVAL_SECONDS, PING_INTERVAL_SECONDS, TimeUnit.SECONDS);
+                    pingSchedules.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, pingFuture);
                 }
 
                 @Override
                 public void onMessage(WebSocket webSocket, String text) {
                     try {
 //                        log.debug("Poloniex received WebSocket text message for group {} (type: {}): {}", groupId, type, text);
+                        lastMessageTime = System.currentTimeMillis();
+                        messageReceived = true; // Mark message received
+
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
                         if (message.containsKey("event") && "subscribe".equals(message.get("event"))) {
                             log.info("Poloniex subscription confirmed for group {} (type: {}): {}", groupId, type, message.get("symbols"));
@@ -164,33 +198,33 @@ public class PoloniexOrderBookService implements ExchangeOrderBookService {
                             log.error("Poloniex WebSocket error for group {} (type: {}): {}", groupId, type, message.get("msg"));
                             return;
                         }
-                        if (text.equals("ping")) {
+                        if (text.contains("ping")) {
                             webSocket.send("pong");
-                            log.debug("Poloniex sent pong for group {} (type: {})", groupId, type);
+                            log.debug("Poloniex received server ping, sent pong for group {} (type: {})", groupId, type);
                             return;
                         }
                         if (!message.containsKey("channel") || !message.containsKey("data") || !"book".equals(message.get("channel"))) {
-                            log.debug("Poloniex received non-book text message for group {}: {}", groupId, text);
+                            log.debug("Poloniex received non-book text message for group {} (type: {}): {}", groupId, type, text);
                             return;
                         }
                         List<Map<String, Object>> dataList = (List<Map<String, Object>>) message.get("data");
                         if (dataList.isEmpty()) {
-//                            log.debug("Poloniex received empty data list for group {}: {}", groupId, text);
+                            log.debug("Poloniex received empty data list for group {} (type: {}): {}", groupId, type, text);
                             return;
                         }
                         for (Map<String, Object> data : dataList) {
                             String symbol = type.equals("SPOT")
                                     ? ((String) data.get("symbol")).replace("_", "")
-                                    : ((String) data.get("s")).replaceAll("_","").replace("PERP", "");
+                                    : ((String) data.get("s")).replaceAll("_", "").replace("PERP", "");
                             if (!symbols.contains(symbol)) {
-//                                log.warn("Poloniex received unexpected symbol {} for group {} (type: {}), expected: {}", symbol, groupId, type, symbols);
+                                log.warn("Poloniex received unexpected symbol {} for group {} (type: {}), expected: {}", symbol, groupId, type, symbols);
                                 continue;
                             }
                             String timestamp = data.get("ts").toString();
                             boolean isSnapshot = type.equals("SPOT") ? data.containsKey("seqNum") : data.containsKey("u");
                             OrderBook orderBook = parseOrderBook(data, symbol, type, timestamp, isSnapshot);
                             if (orderBook.getBids().isEmpty() && orderBook.getAsks().isEmpty()) {
-//                                log.debug("Poloniex order book for {} (type: {}, group: {}): empty bids and asks, skipping", symbol, type, groupId);
+                                log.debug("Poloniex order book for {} (type: {}, group: {}): empty bids and asks, skipping", symbol, type, groupId);
                                 continue;
                             }
 //                            log.info("Poloniex received order book for {} (type: {}, group: {}): {} bids, {} asks",
@@ -206,6 +240,8 @@ public class PoloniexOrderBookService implements ExchangeOrderBookService {
                 public void onMessage(WebSocket webSocket, ByteString bytes) {
                     try {
                         String text = decompressGzip(bytes);
+                        lastMessageTime = System.currentTimeMillis();
+                        messageReceived = true; // Mark message received
                         onMessage(webSocket, text);
                     } catch (Exception e) {
                         log.error("Poloniex error processing WebSocket byte message for group {} (type: {}): {}", groupId, type, e.getMessage(), e);
@@ -216,6 +252,7 @@ public class PoloniexOrderBookService implements ExchangeOrderBookService {
                 public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                     log.error("Poloniex WebSocket error for group {} (type: {}, symbols: {}): {}", groupId, type, symbols, t.getMessage(), t);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
+                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
@@ -223,12 +260,24 @@ public class PoloniexOrderBookService implements ExchangeOrderBookService {
                 public void onClosing(WebSocket webSocket, int code, String reason) {
                     log.warn("Poloniex WebSocket for group {} (type: {}, symbols: {}) closing, code: {}, reason: {}", groupId, type, symbols, code, reason);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
+                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
                 @Override
                 public void onClosed(WebSocket webSocket, int code, String reason) {
                     log.warn("Poloniex WebSocket for group {} (type: {}, symbols: {}) closed, code: {}, reason: {}", groupId, type, symbols, code, reason);
+                    stopPingScheduler(type, groupId);
+                }
+
+                private void stopPingScheduler(String type, int groupId) {
+                    Map<Integer, ScheduledFuture> schedules = pingSchedules.getOrDefault(type, new ConcurrentHashMap<>());
+                    ScheduledFuture<?> future = schedules.remove(groupId);
+                    if (future != null) {
+                        future.cancel(false);
+                        pingScheduler.shutdown();
+                        log.debug("Poloniex WS for group {} (type: {}) ping scheduler stopped", groupId, type);
+                    }
                 }
             };
             okHttpClient.newWebSocket(request, listener);

@@ -15,9 +15,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.*;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPInputStream;
 
@@ -34,11 +32,14 @@ public class CoinExOrderBookService implements ExchangeOrderBookService {
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
     private final Map<String, OrderBook> localOrderBooks = new ConcurrentHashMap<>();
+    private final Map<String, Map<Integer, ScheduledFuture>> pingSchedules = new ConcurrentHashMap<>();
     private static final int SYMBOLS_PER_STREAM = 50; // CoinEx позволяет до 10 пар в одной подписке
     private static final String EXCHANGE_NAME = "COINEX";
     private static final String SPOT_TYPE = "SPOT";
     private static final String FUTURES_TYPE = "FUTURES";
     private static final int ORDERBOOK_DEPTH = 10;
+    private static final long PING_INTERVAL_SECONDS = 30; // Интервал отправки ping (меньше 60 секунд)
+    private static final long PONG_TIMEOUT_SECONDS = 5; // Таймаут ожидания pong
 
     /**
      * Инициализирует сервис, загружая торговые пары и устанавливая WebSocket-соединения.
@@ -60,6 +61,11 @@ public class CoinExOrderBookService implements ExchangeOrderBookService {
             for (int i = 0; i < symbolGroups.size(); i++) {
                 int finalI = i;
                 subscribeToSymbols(symbolGroups.get(finalI), type, finalI);
+                try {
+                    Thread.sleep(300);
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
             }
         });
     }
@@ -102,6 +108,8 @@ public class CoinExOrderBookService implements ExchangeOrderBookService {
         }
     }
 
+
+
     /**
      * Запускает WebSocket-соединение для группы символов.
      *
@@ -117,6 +125,8 @@ public class CoinExOrderBookService implements ExchangeOrderBookService {
             Request request = new Request.Builder().url(wsUrl).build();
             WebSocket webSocket = okHttpClient.newWebSocket(request, new WebSocketListener() {
                 private final ScheduledExecutorService pingScheduler = Executors.newSingleThreadScheduledExecutor();
+                private long lastPongTime = System.currentTimeMillis();
+                private boolean pongReceived = true; // Флаг для отслеживания получения pong
 
                 @Override
                 public void onOpen(WebSocket webSocket, Response response) {
@@ -134,7 +144,7 @@ public class CoinExOrderBookService implements ExchangeOrderBookService {
                     subscribeMessage.put("method", "depth.subscribe");
                     subscribeMessage.put("params", Collections.singletonMap("market_list", marketList));
                     subscribeMessage.put("id", groupId + 1);
-                    String subscribeJson = null;
+                    String subscribeJson;
                     try {
                         subscribeJson = objectMapper.writeValueAsString(subscribeMessage);
                     } catch (JsonProcessingException e) {
@@ -145,20 +155,30 @@ public class CoinExOrderBookService implements ExchangeOrderBookService {
                     log.info("CoinEx subscribe message sent: {}", sent);
                     webSockets.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, webSocket);
 
-//                    // Запускаем периодическую отправку ping
-//                    pingScheduler.scheduleAtFixedRate(() -> {
-//                        try {
-//                            Map<String, Object> pingMessage = new HashMap<>();
-//                            pingMessage.put("method", "server.ping");
-//                            pingMessage.put("params", new HashMap<>());
-//                            pingMessage.put("id", groupId + 1000);
-//                            String pingJson = objectMapper.writeValueAsString(pingMessage);
-//                            webSocket.send(pingJson);
-//                            log.debug("CoinEx sent ping for group {} (type: {}): {}", groupId, type, pingJson);
-//                        } catch (Exception e) {
-//                            log.error("CoinEx failed to send ping for group {} (type: {}): {}", groupId, type, e.getMessage());
-//                        }
-//                    }, 10, 10, TimeUnit.SECONDS);
+                    // Запускаем периодическую отправку ping и проверку pong
+                    ScheduledFuture<?> pingFuture = pingScheduler.scheduleAtFixedRate(() -> {
+                        try {
+                            long currentTime = System.currentTimeMillis();
+                            // Проверяем, получен ли pong в течение таймаута
+                            if (currentTime - lastPongTime >= PONG_TIMEOUT_SECONDS * 1000 && !pongReceived) {
+                                log.warn("CoinEx WS group {} (type: {}) did not receive pong, initiating reconnect", groupId, type);
+                                webSocket.close(1000, "No pong received");
+                                return;
+                            }
+                            // Отправляем ping
+                            Map<String, Object> pingMessage = new HashMap<>();
+                            pingMessage.put("method", "server.ping");
+                            pingMessage.put("params", new HashMap<>());
+                            pingMessage.put("id", groupId + 1000);
+                            String pingJson = objectMapper.writeValueAsString(pingMessage);
+                            webSocket.send(pingJson);
+                            pongReceived = false; // Ожидаем новый pong
+                            log.debug("CoinEx sent ping for group {} (type: {}): {}", groupId, type, pingJson);
+                        } catch (Exception e) {
+                            log.error("CoinEx failed to send ping for group {} (type: {}): {}", groupId, type, e.getMessage());
+                        }
+                    }, PING_INTERVAL_SECONDS, PING_INTERVAL_SECONDS, TimeUnit.SECONDS);
+                    pingSchedules.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, pingFuture);
                 }
 
                 @Override
@@ -166,6 +186,12 @@ public class CoinExOrderBookService implements ExchangeOrderBookService {
                     try {
 //                        log.debug("CoinEx received WebSocket text message for group {} (type: {}): {}", groupId, type, text);
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
+                        if (text.contains("pong")) {
+                            lastPongTime = System.currentTimeMillis();
+                            pongReceived = true;
+                            log.debug("CoinEx received pong for group {} (type: {}): {}", groupId, type, text);
+                            return;
+                        }
                         if (!message.containsKey("method") || !message.containsKey("data") || !"depth.update".equals(message.get("method"))) {
                             log.debug("CoinEx received non-depth text message for group {}: {}", groupId, text);
                             return;
@@ -195,6 +221,12 @@ public class CoinExOrderBookService implements ExchangeOrderBookService {
                         String text = decompressGzip(bytes);
 //                        log.debug("CoinEx received WebSocket byte message for group {} (type: {}): {}", groupId, type, text);
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
+                        if (text.contains("pong")) {
+                            lastPongTime = System.currentTimeMillis();
+                            pongReceived = true;
+                            log.debug("CoinEx received pong for group {} (type: {}): {}", groupId, type, text);
+                            return;
+                        }
                         if (!message.containsKey("method") || !message.containsKey("data") || !"depth.update".equals(message.get("method"))) {
                             log.debug("CoinEx received non-depth byte message for group {}: {}", groupId, text);
                             return;
@@ -222,7 +254,7 @@ public class CoinExOrderBookService implements ExchangeOrderBookService {
                 public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                     log.error("CoinEx WebSocket error for group {} (type: {}): {}", groupId, type, t.getMessage(), t);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
-                    pingScheduler.shutdown();
+                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
@@ -230,14 +262,24 @@ public class CoinExOrderBookService implements ExchangeOrderBookService {
                 public void onClosing(WebSocket webSocket, int code, String reason) {
                     log.warn("CoinEx WebSocket for group {} (type: {}) closing, code: {}, reason: {}", groupId, type, code, reason);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
-                    pingScheduler.shutdown();
+                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
                 @Override
                 public void onClosed(WebSocket webSocket, int code, String reason) {
                     log.warn("CoinEx WebSocket for group {} (type: {}) closed, code: {}, reason: {}", groupId, type, code, reason);
-                    pingScheduler.shutdown();
+                    stopPingScheduler(type, groupId);
+                }
+
+                private void stopPingScheduler(String type, int groupId) {
+                    Map<Integer, ScheduledFuture> schedules = pingSchedules.getOrDefault(type, new ConcurrentHashMap<>());
+                    ScheduledFuture<?> future = schedules.remove(groupId);
+                    if (future != null) {
+                        future.cancel(false);
+                        pingScheduler.shutdown();
+                        log.debug("CoinEx WS group {} (type: {}) ping scheduler stopped", groupId, type);
+                    }
                 }
             });
         } catch (Exception e) {

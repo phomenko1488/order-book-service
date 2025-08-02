@@ -15,7 +15,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.*;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPInputStream;
 
@@ -32,11 +32,14 @@ public class HuobiOrderBookService implements ExchangeOrderBookService {
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
     private final Map<String, OrderBook> localOrderBooks = new ConcurrentHashMap<>();
+    private final Map<String, Map<Integer, ScheduledFuture>> pingSchedules = new ConcurrentHashMap<>();
     private static final int SYMBOLS_PER_STREAM = 10; // Huobi позволяет до 50, используем 10 для оптимизации
     private static final String EXCHANGE_NAME = "HTX";
     private static final String SPOT_TYPE = "SPOT";
     private static final String FUTURES_TYPE = "FUTURES";
     private static final int ORDERBOOK_DEPTH = 10;
+    private static final long PING_INTERVAL_SECONDS = 15; // Интервал отправки ping
+    private static final long PING_TIMEOUT_SECONDS = 30; // Таймаут ожидания server ping
 
     /**
      * Инициализирует сервис, загружая торговые пары и устанавливая WebSocket-соединения.
@@ -58,6 +61,11 @@ public class HuobiOrderBookService implements ExchangeOrderBookService {
             for (int i = 0; i < symbolGroups.size(); i++) {
                 int finalI = i;
                 subscribeToSymbols(symbolGroups.get(finalI), type, finalI);
+                try {
+                    Thread.sleep(300);
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
             }
         });
     }
@@ -115,6 +123,10 @@ public class HuobiOrderBookService implements ExchangeOrderBookService {
         try {
             Request request = new Request.Builder().url(wsUrl).build();
             WebSocket webSocket = okHttpClient.newWebSocket(request, new WebSocketListener() {
+                private final ScheduledExecutorService pingScheduler = Executors.newSingleThreadScheduledExecutor();
+                private long lastServerPingTime = System.currentTimeMillis();
+                private boolean serverPingReceived = true; // Флаг для отслеживания получения server ping
+
                 @Override
                 public void onOpen(WebSocket webSocket, Response response) {
                     log.info("Huobi WebSocket for group {} (type: {}, symbols: {}) connected", groupId, type, symbols);
@@ -123,7 +135,7 @@ public class HuobiOrderBookService implements ExchangeOrderBookService {
                         Map<String, Object> subscribeMessage = new HashMap<>();
                         subscribeMessage.put("sub", "market." + normalizedSymbol + ".depth.step0");
                         subscribeMessage.put("id", "id_" + symbol + "_" + groupId);
-                        String subscribeJson = null;
+                        String subscribeJson;
                         try {
                             subscribeJson = objectMapper.writeValueAsString(subscribeMessage);
                         } catch (JsonProcessingException e) {
@@ -134,6 +146,29 @@ public class HuobiOrderBookService implements ExchangeOrderBookService {
                         log.info("Huobi subscribe message for {} sent: {}", symbol, sent);
                     }
                     webSockets.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, webSocket);
+
+                    // Запускаем периодическую отправку ping и проверку server ping
+                    ScheduledFuture<?> pingFuture = pingScheduler.scheduleAtFixedRate(() -> {
+                        try {
+                            long currentTime = System.currentTimeMillis();
+                            // Проверяем, получен ли server ping в течение таймаута
+                            if (currentTime - lastServerPingTime >= PING_TIMEOUT_SECONDS * 1000 && !serverPingReceived) {
+                                log.warn("Huobi WS group {} (type: {}) did not receive server ping, initiating reconnect", groupId, type);
+                                webSocket.close(1000, "No server ping received");
+                                return;
+                            }
+                            // Отправляем ping
+                            Map<String, Object> pingMessage = new HashMap<>();
+                            pingMessage.put("ping", currentTime);
+                            String pingJson = objectMapper.writeValueAsString(pingMessage);
+                            webSocket.send(pingJson);
+                            serverPingReceived = false; // Ожидаем новый server ping
+                            log.debug("Huobi sent client ping for group {} (type: {}): {}", groupId, type, pingJson);
+                        } catch (Exception e) {
+                            log.error("Huobi failed to send client ping for group {} (type: {}): {}", groupId, type, e.getMessage());
+                        }
+                    }, PING_INTERVAL_SECONDS, PING_INTERVAL_SECONDS, TimeUnit.SECONDS);
+                    pingSchedules.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, pingFuture);
                 }
 
                 @Override
@@ -142,9 +177,11 @@ public class HuobiOrderBookService implements ExchangeOrderBookService {
 //                        log.debug("Huobi received WebSocket text message for group {} (type: {}): {}", groupId, type, text);
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
                         if (message.containsKey("ping")) {
+                            lastServerPingTime = System.currentTimeMillis();
+                            serverPingReceived = true;
                             String pong = objectMapper.writeValueAsString(Map.of("pong", message.get("ping")));
                             webSocket.send(pong);
-//                            log.debug("Huobi sent pong for group {} (type: {})", groupId, type);
+                            log.debug("Huobi received server ping and sent pong for group {} (type: {}): {}", groupId, type, text);
                             return;
                         }
                         if (!message.containsKey("ch") || !message.containsKey("tick")) {
@@ -179,9 +216,11 @@ public class HuobiOrderBookService implements ExchangeOrderBookService {
 //                        log.debug("Huobi received WebSocket byte message for group {} (type: {}): {}", groupId, type, text);
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
                         if (message.containsKey("ping")) {
+                            lastServerPingTime = System.currentTimeMillis();
+                            serverPingReceived = true;
                             String pong = objectMapper.writeValueAsString(Map.of("pong", message.get("ping")));
                             webSocket.send(pong);
-//                            log.debug("Huobi sent pong for group {} (type: {})", groupId, type);
+                            log.debug("Huobi received server ping and sent pong for group {} (type: {}): {}", groupId, type, text);
                             return;
                         }
                         if (!message.containsKey("ch") || !message.containsKey("tick")) {
@@ -193,8 +232,8 @@ public class HuobiOrderBookService implements ExchangeOrderBookService {
                         String symbol = channel.split("\\.")[1].toUpperCase();
                         if (type.equals("FUTURES")) symbol = symbol.replace("-USDT", "USDT");
                         if (!symbols.contains(symbol)) {
-//                            log.warn("Huobi received unexpected symbol {} for group {} (type: {}), expected one of {}",
-//                                    symbol, groupId, type, symbols);
+                            log.warn("Huobi received unexpected symbol {} for group {} (type: {}), expected one of {}",
+                                    symbol, groupId, type, symbols);
                             return;
                         }
                         Map<String, Object> tick = (Map<String, Object>) message.get("tick");
@@ -213,19 +252,32 @@ public class HuobiOrderBookService implements ExchangeOrderBookService {
                 public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                     log.error("Huobi WebSocket error for group {} (type: {}): {}", groupId, type, t.getMessage(), t);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
+                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
                 @Override
                 public void onClosing(WebSocket webSocket, int code, String reason) {
-//                    log.warn("Huobi WebSocket for group {} (type: {}) closing, code: {}, reason: {}", groupId, type, code, reason);
+                    log.warn("Huobi WebSocket for group {} (type: {}) closing, code: {}, reason: {}", groupId, type, code, reason);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
+                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
                 @Override
                 public void onClosed(WebSocket webSocket, int code, String reason) {
                     log.warn("Huobi WebSocket for group {} (type: {}) closed, code: {}, reason: {}", groupId, type, code, reason);
+                    stopPingScheduler(type, groupId);
+                }
+
+                private void stopPingScheduler(String type, int groupId) {
+                    Map<Integer, ScheduledFuture> schedules = pingSchedules.getOrDefault(type, new ConcurrentHashMap<>());
+                    ScheduledFuture<?> future = schedules.remove(groupId);
+                    if (future != null) {
+                        future.cancel(false);
+                        pingScheduler.shutdown();
+                        log.debug("Huobi WS group {} (type: {}) ping scheduler stopped", groupId, type);
+                    }
                 }
             });
         } catch (Exception e) {

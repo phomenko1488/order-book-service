@@ -19,6 +19,7 @@ services:
     environment:
       REDIS_HOST: redis
       REDIS_PORT: 6379
+      JAVA_OPTS: "-Xmx2g -Xms1g -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/tmp"
     depends_on:
       redis:
         condition: service_healthy

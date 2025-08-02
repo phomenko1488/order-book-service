@@ -12,6 +12,10 @@ import org.springframework.stereotype.Service;
 import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 @Service
@@ -23,10 +27,12 @@ public class BitgetOrderBookService implements ExchangeOrderBookService {
     private final OkHttpClient okHttpClient;
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
+    private final Map<String, Map<Integer, ScheduledFuture>> pingSchedules = new ConcurrentHashMap<>();
     private static final String EXCHANGE_NAME = "BITGET";
     private static final String SPOT_TYPE = "SPOT";
     private static final String FUTURES_TYPE = "FUTURES";
     private static final int SYMBOLS_PER_STREAM = 10;
+    private static final long PING_INTERVAL_SECONDS = 30;
 
     @Override
     public void init() {
@@ -50,6 +56,11 @@ public class BitgetOrderBookService implements ExchangeOrderBookService {
             for (int i = 0; i < symbolGroups.size(); i++) {
                 int groupId = i;
                 subscribeToSymbols(symbolGroups.get(groupId), type, groupId);
+                try {
+                    Thread.sleep(300);
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
             }
             log.info("Bitget {} was successfully subscribed to all symbols", type);
         });
@@ -90,6 +101,8 @@ public class BitgetOrderBookService implements ExchangeOrderBookService {
         try {
             Request request = new Request.Builder().url(wsUrl).build();
             WebSocket webSocket = okHttpClient.newWebSocket(request, new WebSocketListener() {
+                private final ScheduledExecutorService pingScheduler = new ScheduledThreadPoolExecutor(1);
+
                 @Override
                 public void onOpen(WebSocket webSocket, Response response) {
                     log.info("Bitget WebSocket for group {} (type: {}, first symbol: {}) connected", groupId, type, symbols.get(0));
@@ -101,6 +114,17 @@ public class BitgetOrderBookService implements ExchangeOrderBookService {
                     webSocket.send(subscribeMessage);
                     log.debug("Bitget sent subscribe message for group {} (type: {}): {}", groupId, type, subscribeMessage);
                     webSockets.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, webSocket);
+
+                    // Запуск периодической отправки пинг-сообщений
+                    ScheduledFuture<?> pingFuture = pingScheduler.scheduleAtFixedRate(() -> {
+                        try {
+                            webSocket.send("{\"ping\":\"ping\"}");
+                            log.debug("Bitget WS group {} (type: {}) sent ping", groupId, type);
+                        } catch (Exception e) {
+                            log.error("Bitget WS group {} (type: {}) failed to send ping: {}", groupId, type, e.getMessage());
+                        }
+                    }, PING_INTERVAL_SECONDS, PING_INTERVAL_SECONDS, TimeUnit.SECONDS);
+                    pingSchedules.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, pingFuture);
                 }
 
                 @Override
@@ -108,6 +132,18 @@ public class BitgetOrderBookService implements ExchangeOrderBookService {
                     try {
 //                        log.debug("Bitget received WebSocket message for group {} (type: {}): {}", groupId, type, text);
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
+
+                        // Обработка пинг-сообщения от сервера
+                        if (message.containsKey("ping") && "ping".equals(message.get("ping"))) {
+                            try {
+                                webSocket.send("{\"pong\":\"pong\"}");
+                                log.debug("Bitget WS group {} (type: {}) received ping, sent pong", groupId, type);
+                            } catch (Exception e) {
+                                log.error("Bitget WS group {} (type: {}) failed to send pong: {}", groupId, type, e.getMessage());
+                            }
+                            return;
+                        }
+
                         if (!message.containsKey("action") || !message.containsKey("data")) {
 //                            log.debug("Bitget received non-data message for group {} (type: {}): {}", groupId, type, text);
                             return;
@@ -156,6 +192,7 @@ public class BitgetOrderBookService implements ExchangeOrderBookService {
                 public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                     log.error("Bitget WebSocket error for group {} (type: {}): {}", groupId, type, t.getMessage(), t);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
+                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
@@ -163,12 +200,23 @@ public class BitgetOrderBookService implements ExchangeOrderBookService {
                 public void onClosing(WebSocket webSocket, int code, String reason) {
                     log.warn("Bitget WebSocket for group {} (type: {}) closing, code: {}, reason: {}", groupId, type, code, reason);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
+                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
                 @Override
                 public void onClosed(WebSocket webSocket, int code, String reason) {
                     log.warn("Bitget WebSocket for group {} (type: {}) closed, code: {}, reason: {}", groupId, type, code, reason);
+                    stopPingScheduler(type, groupId);
+                }
+
+                private void stopPingScheduler(String type, int groupId) {
+                    Map<Integer, ScheduledFuture> schedules = pingSchedules.getOrDefault(type, new ConcurrentHashMap<>());
+                    ScheduledFuture<?> future = schedules.remove(groupId);
+                    if (future != null) {
+                        future.cancel(false);
+                        log.debug("Bitget WS group {} (type: {}) ping scheduler stopped", groupId, type);
+                    }
                 }
             });
         } catch (Exception e) {
@@ -193,6 +241,13 @@ public class BitgetOrderBookService implements ExchangeOrderBookService {
                 log.info("Bitget unsubscribed from symbols {} (type: {}, group: {})", symbols, type, groupId);
             } catch (Exception e) {
                 log.error("Bitget failed to unsubscribe from symbols {} (type: {}, group: {}): {}", symbols, type, groupId, e.getMessage());
+            }
+            // Остановка планировщика пингов
+            Map<Integer, ScheduledFuture> schedules = pingSchedules.getOrDefault(type, new ConcurrentHashMap<>());
+            ScheduledFuture<?> future = schedules.remove(groupId);
+            if (future != null) {
+                future.cancel(false);
+                log.debug("Bitget WS group {} (type: {}) ping scheduler stopped", groupId, type);
             }
         }
     }

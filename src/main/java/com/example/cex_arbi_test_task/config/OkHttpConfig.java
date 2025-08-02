@@ -15,13 +15,18 @@ public class OkHttpConfig {
 
     @Bean
     public OkHttpClient okHttpClient() {
-        Dispatcher dispatcher = new Dispatcher();
-        dispatcher.setMaxRequests(10000000);
-        dispatcher.setMaxRequestsPerHost(10000000);
+        // Создаем Dispatcher без жестких лимитов
+        Dispatcher dispatcher = new Dispatcher(Executors.newCachedThreadPool());
+        dispatcher.setMaxRequests(Integer.MAX_VALUE); // Убираем лимит на общее количество запросов
+        dispatcher.setMaxRequestsPerHost(Integer.MAX_VALUE); // Убираем лимит на запросы на хост
+
         return new OkHttpClient.Builder()
-                .connectionPool(new ConnectionPool(200, 10, TimeUnit.MINUTES))
+                .connectionPool(new ConnectionPool(Integer.MAX_VALUE, 5, TimeUnit.MINUTES)) // Безлимитный пул соединений
                 .dispatcher(dispatcher)
-                .pingInterval(Duration.ofSeconds(30)) // Пинг каждые 30 секунд для поддержания соединения
+                .pingInterval(Duration.ofSeconds(15)) // Пинг для поддержания веб-сокетов
+                .readTimeout(Duration.ofSeconds(0)) // Без таймаута чтения для веб-сокетов
+                .writeTimeout(Duration.ofSeconds(0)) // Без таймаута записи
+                .connectTimeout(Duration.ofSeconds(30)) // Таймаут подключения
                 .build();
     }
 }

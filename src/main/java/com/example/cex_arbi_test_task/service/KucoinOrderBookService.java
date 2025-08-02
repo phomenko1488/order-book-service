@@ -14,7 +14,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.*;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPInputStream;
 
@@ -31,12 +31,15 @@ public class KucoinOrderBookService implements ExchangeOrderBookService {
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
     private final Map<String, OrderBook> localOrderBooks = new ConcurrentHashMap<>();
+    private final Map<String, Map<Integer, ScheduledFuture>> pingSchedules = new ConcurrentHashMap<>();
     private static final int SYMBOLS_PER_STREAM = 100; // KuCoin allows up to 100 symbols per connection
     private static final String EXCHANGE_NAME = "KUCOIN";
     private static final String SPOT_TYPE = "SPOT";
     private static final String FUTURES_TYPE = "FUTURES";
     private static final int ORDERBOOK_DEPTH = 10;
     private static final MediaType JSON = MediaType.parse("application/json; charset=utf-8");
+    private static final long PING_INTERVAL_SECONDS = 10; // KuCoin recommends 10-15 seconds
+    private static final long PONG_TIMEOUT_SECONDS = 20; // Timeout for receiving pong
 
     /**
      * Initializes the service by fetching spot and futures trading pairs and starting WebSocket connections.
@@ -59,6 +62,11 @@ public class KucoinOrderBookService implements ExchangeOrderBookService {
             activeSymbolsByType.put(type, symbols);
             for (int i = 0; i < symbolGroups.size(); i++) {
                 subscribeToSymbols(symbolGroups.get(i), type, i);
+                try {
+                    Thread.sleep(300);
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
             }
         });
     }
@@ -165,7 +173,9 @@ public class KucoinOrderBookService implements ExchangeOrderBookService {
         try {
             Request request = new Request.Builder().url(wsUrl).build();
             WebSocketListener listener = new WebSocketListener() {
-                private final Timer pingTimer = new Timer();
+                private final ScheduledExecutorService pingScheduler = Executors.newSingleThreadScheduledExecutor();
+                private long lastPongTime = System.currentTimeMillis();
+                private boolean pongReceived = true; // Flag to track pong reception
 
                 @Override
                 public void onOpen(WebSocket webSocket, Response response) {
@@ -177,17 +187,30 @@ public class KucoinOrderBookService implements ExchangeOrderBookService {
                                 "{\"id\":%d,\"type\":\"subscribe\",\"topic\":\"%s\",\"privateChannel\":false,\"response\":true}",
                                 connectId, topic);
                         webSocket.send(subscribeMessage);
-//                        log.debug("KuCoin sent subscribe message for {} (index: {}, symbol: {}): {}", type, index, symbol, subscribeMessage);
+                        log.debug("KuCoin sent subscribe message for {} (index: {}, symbol: {}): {}", type, index, symbol, subscribeMessage);
                     }
                     webSockets.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(index, webSocket);
-                    // Send ping every 10 seconds
-                    pingTimer.scheduleAtFixedRate(new TimerTask() {
-                        @Override
-                        public void run() {
-                            webSocket.send(String.format("{\"id\":%d,\"type\":\"ping\"}", connectId));
-//                            log.debug("KuCoin sent ping for {} (index: {})", type, index);
+
+                    // Schedule ping and pong timeout check
+                    ScheduledFuture<?> pingFuture = pingScheduler.scheduleAtFixedRate(() -> {
+                        try {
+                            long currentTime = System.currentTimeMillis();
+                            // Check if pong was received within timeout
+                            if (currentTime - lastPongTime >= PONG_TIMEOUT_SECONDS * 1000 && !pongReceived) {
+                                log.warn("KuCoin WS for {} (index: {}) did not receive pong, initiating reconnect", type, index);
+                                webSocket.close(1000, "No pong received");
+                                return;
+                            }
+                            // Send ping
+                            String pingMessage = String.format("{\"id\":%d,\"type\":\"ping\"}", connectId);
+                            webSocket.send(pingMessage);
+                            pongReceived = false; // Expect a new pong
+                            log.debug("KuCoin sent ping for {} (index: {}): {}", type, index, pingMessage);
+                        } catch (Exception e) {
+                            log.error("KuCoin failed to send ping for {} (index: {}): {}", type, index, e.getMessage());
                         }
-                    }, 10_000, 10_000);
+                    }, PING_INTERVAL_SECONDS, PING_INTERVAL_SECONDS, TimeUnit.SECONDS);
+                    pingSchedules.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(index, pingFuture);
                 }
 
                 @Override
@@ -196,6 +219,12 @@ public class KucoinOrderBookService implements ExchangeOrderBookService {
 //                        log.debug("KuCoin received WebSocket message for {} (index: {}): {}", type, index, text);
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
                         String msgType = (String) message.getOrDefault("type", "");
+                        if (text.contains("pong")) {
+                            lastPongTime = System.currentTimeMillis();
+                            pongReceived = true;
+                            log.debug("KuCoin received pong for {} (index: {}): {}", type, index, text);
+                            return;
+                        }
                         if ("error".equals(msgType)) {
                             log.error("KuCoin WebSocket error for {} (index: {}): {}", type, index, message.get("data"));
                             webSocket.close(1000, "Error received");
@@ -249,7 +278,7 @@ public class KucoinOrderBookService implements ExchangeOrderBookService {
                 public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                     log.error("KuCoin WebSocket error for {} (index: {}): {}", type, index, t.getMessage(), t);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(index);
-                    pingTimer.cancel();
+                    stopPingScheduler(type, index);
                     reconnect(symbols, type, index);
                 }
 
@@ -257,14 +286,24 @@ public class KucoinOrderBookService implements ExchangeOrderBookService {
                 public void onClosing(WebSocket webSocket, int code, String reason) {
                     log.warn("KuCoin WebSocket for {} (index: {}) closing, code: {}, reason: {}", type, index, code, reason);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(index);
-                    pingTimer.cancel();
+                    stopPingScheduler(type, index);
                     reconnect(symbols, type, index);
                 }
 
                 @Override
                 public void onClosed(WebSocket webSocket, int code, String reason) {
                     log.warn("KuCoin WebSocket for {} (index: {}) closed, code: {}, reason: {}", type, index, code, reason);
-                    pingTimer.cancel();
+                    stopPingScheduler(type, index);
+                }
+
+                private void stopPingScheduler(String type, int index) {
+                    Map<Integer, ScheduledFuture> schedules = pingSchedules.getOrDefault(type, new ConcurrentHashMap<>());
+                    ScheduledFuture<?> future = schedules.remove(index);
+                    if (future != null) {
+                        future.cancel(false);
+                        pingScheduler.shutdown();
+                        log.debug("KuCoin WS for {} (index: {}) ping scheduler stopped", type, index);
+                    }
                 }
             };
             okHttpClient.newWebSocket(request, listener);

@@ -11,7 +11,7 @@ import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.*;
 import java.util.stream.Collectors;
 
 @Service
@@ -24,11 +24,14 @@ public class BybitOrderBookService implements ExchangeOrderBookService {
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
     private final Map<String, OrderBook> localOrderBooks = new ConcurrentHashMap<>();
+    private final Map<String, Map<Integer, ScheduledFuture>> pingSchedules = new ConcurrentHashMap<>();
     private static final String EXCHANGE_NAME = "BYBIT";
     private static final String SPOT_TYPE = "SPOT";
     private static final String FUTURES_TYPE = "FUTURES";
     private static final int SYMBOLS_PER_STREAM = 10;
     private static final int ORDERBOOK_DEPTH = 10;
+    private static final long PING_INTERVAL_SECONDS = 20; // Как указано в документации Bybit
+    private static final long PONG_TIMEOUT_SECONDS = 30; // Таймаут ожидания ответа от сервера
 
     @Override
     public void init() {
@@ -53,6 +56,11 @@ public class BybitOrderBookService implements ExchangeOrderBookService {
             for (int i = 0; i < symbolGroups.size(); i++) {
                 int groupId = i;
                 subscribeToSymbols(symbolGroups.get(groupId), type, groupId);
+                try {
+                    Thread.sleep(300);
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
             }
         });
     }
@@ -90,6 +98,10 @@ public class BybitOrderBookService implements ExchangeOrderBookService {
         try {
             Request request = new Request.Builder().url(wsUrl).build();
             WebSocket webSocket = okHttpClient.newWebSocket(request, new WebSocketListener() {
+                private final ScheduledExecutorService pingScheduler = new ScheduledThreadPoolExecutor(1);
+                private long lastPongTime = System.currentTimeMillis();
+                private boolean pongReceived = true; // Флаг для отслеживания получения pong
+
                 @Override
                 public void onOpen(WebSocket webSocket, Response response) {
                     log.info("Bybit WebSocket for group {} (type: {}, first symbol: {}) connected", groupId, type, symbols.get(0));
@@ -100,13 +112,39 @@ public class BybitOrderBookService implements ExchangeOrderBookService {
                     webSocket.send(subscribeMessage);
                     log.debug("Bybit sent subscribe message for group {} (type: {}): {}", groupId, type, subscribeMessage);
                     webSockets.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, webSocket);
+
+                    // Запуск периодической отправки JSON-пинг сообщений
+                    ScheduledFuture<?> pingFuture = pingScheduler.scheduleAtFixedRate(() -> {
+                        try {
+                            long currentTime = System.currentTimeMillis();
+                            if (currentTime - lastPongTime >= PONG_TIMEOUT_SECONDS * 1000 && !pongReceived) {
+                                log.warn("Bybit WS group {} (type: {}) did not receive pong, initiating reconnect", groupId, type);
+                                webSocket.close(1000, "No pong received");
+                                return;
+                            }
+                            webSocket.send("{\"op\":\"ping\"}");
+                            pongReceived = false;
+                            log.debug("Bybit WS group {} (type: {}) sent JSON ping", groupId, type);
+                        } catch (Exception e) {
+                            log.error("Bybit WS group {} (type: {}) failed to send JSON ping: {}", groupId, type, e.getMessage());
+                        }
+                    }, PING_INTERVAL_SECONDS, PING_INTERVAL_SECONDS, TimeUnit.SECONDS);
+                    pingSchedules.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, pingFuture);
                 }
 
                 @Override
                 public void onMessage(WebSocket webSocket, String text) {
                     try {
-//                        log.debug("Bybit received WebSocket message for group {} (type: {}): {}", groupId, type, text);
+//                        log.debug("Bybit WS group {} (type: {}) received JSON : {}", groupId, type, text);
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
+                        // Обработка JSON-пинга
+                        if (text.contains("pong")) {
+                            lastPongTime = System.currentTimeMillis();
+                            pongReceived = true;
+                            log.debug("Bybit WS group {} (type: {}) received JSON pong: {}", groupId, type, text);
+                            return;
+                        }
+
                         if (!message.containsKey("topic") || !message.containsKey("data")) {
                             log.debug("Bybit received non-data message for group {} (type: {}): {}", groupId, type, text);
                             return;
@@ -145,6 +183,7 @@ public class BybitOrderBookService implements ExchangeOrderBookService {
                 public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                     log.error("Bybit WebSocket error for group {} (type: {}): {}", groupId, type, t.getMessage(), t);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
+                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
@@ -152,12 +191,23 @@ public class BybitOrderBookService implements ExchangeOrderBookService {
                 public void onClosing(WebSocket webSocket, int code, String reason) {
                     log.warn("Bybit WebSocket for group {} (type: {}) closing, code: {}, reason: {}", groupId, type, code, reason);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
+                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
                 @Override
                 public void onClosed(WebSocket webSocket, int code, String reason) {
                     log.warn("Bybit WebSocket for group {} (type: {}) closed, code: {}, reason: {}", groupId, type, code, reason);
+                    stopPingScheduler(type, groupId);
+                }
+
+                private void stopPingScheduler(String type, int groupId) {
+                    Map<Integer, ScheduledFuture> schedules = pingSchedules.getOrDefault(type, new ConcurrentHashMap<>());
+                    ScheduledFuture<?> future = schedules.remove(groupId);
+                    if (future != null) {
+                        future.cancel(false);
+                        log.debug("Bybit WS group {} (type: {}) ping scheduler stopped", groupId, type);
+                    }
                 }
             });
         } catch (Exception e) {

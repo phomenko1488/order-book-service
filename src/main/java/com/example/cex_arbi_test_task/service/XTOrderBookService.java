@@ -12,8 +12,7 @@ import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.*;
 import java.util.stream.Collectors;
 
 /**
@@ -29,11 +28,14 @@ public class XTOrderBookService implements ExchangeOrderBookService {
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
     private final Map<String, OrderBook> localOrderBooks = new ConcurrentHashMap<>();
+    private final Map<String, Map<Integer, ScheduledFuture>> pingSchedules = new ConcurrentHashMap<>();
     private static final int SYMBOLS_PER_STREAM = 25; // Увеличено для оптимизации (XT позволяет до 50 подписок)
     private static final String EXCHANGE_NAME = "XT";
     private static final String SPOT_TYPE = "SPOT";
     private static final String FUTURES_TYPE = "FUTURES";
     private static final int ORDERBOOK_DEPTH = 10;
+    private static final long PING_INTERVAL_SECONDS = 20; // XT recommends <30 seconds
+    private static final long MESSAGE_TIMEOUT_SECONDS = 30; // Timeout for receiving any message
 
     /**
      * Инициализирует сервис, загружая торговые пары и устанавливая WebSocket-соединения.
@@ -57,6 +59,11 @@ public class XTOrderBookService implements ExchangeOrderBookService {
             activeSymbolsByType.put(type, symbols);
             for (int i = 0; i < symbolGroups.size(); i++) {
                 subscribeToSymbols(symbolGroups.get(i), type, i);
+                try {
+                    Thread.sleep(300);
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
             }
         });
     }
@@ -132,6 +139,10 @@ public class XTOrderBookService implements ExchangeOrderBookService {
         try {
             Request request = new Request.Builder().url(wsUrl).build();
             WebSocketListener listener = new WebSocketListener() {
+                private final ScheduledExecutorService pingScheduler = Executors.newSingleThreadScheduledExecutor();
+                private long lastMessageTime = System.currentTimeMillis();
+                private boolean messageReceived = true; // Flag to track message reception
+
                 @Override
                 public void onOpen(WebSocket webSocket, Response response) {
                     log.info("XT WebSocket for group {} (type: {}, symbols: {}) connected", groupId, type, symbols);
@@ -151,15 +162,37 @@ public class XTOrderBookService implements ExchangeOrderBookService {
                         log.error("XT failed to send subscribe message for group {} (type: {}): {}", groupId, type, e.getMessage());
                     }
                     webSockets.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, webSocket);
+
+                    // Schedule ping and message timeout check
+                    ScheduledFuture<?> pingFuture = pingScheduler.scheduleAtFixedRate(() -> {
+                        try {
+                            long currentTime = System.currentTimeMillis();
+                            // Check if any message was received within timeout
+                            if (currentTime - lastMessageTime >= MESSAGE_TIMEOUT_SECONDS * 1000 && !messageReceived) {
+                                log.warn("XT WS for group {} (type: {}) did not receive any message, initiating reconnect", groupId, type);
+                                webSocket.close(1000, "No messages received");
+                                return;
+                            }
+                            // Send ping
+                            webSocket.send("ping");
+                            messageReceived = false; // Expect a server ping or data message
+                            log.debug("XT sent ping for group {} (type: {})", groupId, type);
+                        } catch (Exception e) {
+                            log.error("XT failed to send ping for group {} (type: {}): {}", groupId, type, e.getMessage());
+                        }
+                    }, PING_INTERVAL_SECONDS, PING_INTERVAL_SECONDS, TimeUnit.SECONDS);
+                    pingSchedules.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, pingFuture);
                 }
 
                 @Override
                 public void onMessage(WebSocket webSocket, String text) {
                     try {
-//                        log.debug("XT received WebSocket text message for group {} (type: {}): {}", groupId, type, text);
-                        if (text.equals("ping")) {
+                        log.debug("XT received WebSocket text message for group {} (type: {}): {}", groupId, type, text);
+                        lastMessageTime = System.currentTimeMillis();
+                        messageReceived = true; // Mark message received
+                        if (text.contains("ping")) {
                             webSocket.send("pong");
-                            log.debug("XT sent pong for group {} (type: {})", groupId, type);
+                            log.debug("XT received server ping, sent pong for group {} (type: {})", groupId, type);
                             return;
                         }
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
@@ -168,13 +201,13 @@ public class XTOrderBookService implements ExchangeOrderBookService {
                             return;
                         }
                         if (!"depth".equals(message.get("topic")) || !message.containsKey("data")) {
-                            log.debug("XT received non-depth message for group {}: {}", groupId, text);
+                            log.debug("XT received non-depth message for group {} (type: {}): {}", groupId, type, text);
                             return;
                         }
                         Map<String, Object> data = (Map<String, Object>) message.get("data");
                         String symbol = ((String) data.get("s")).replace("_", "").toUpperCase();
                         if (!symbols.contains(symbol)) {
-//                            log.warn("XT received unexpected symbol {} for group {} (type: {}), expected: {}", symbol, groupId, type, symbols);
+                            log.warn("XT received unexpected symbol {} for group {} (type: {}), expected: {}", symbol, groupId, type, symbols);
                             return;
                         }
                         String updateId = data.get("i") != null ? data.get("i").toString() : "0";
@@ -185,8 +218,8 @@ public class XTOrderBookService implements ExchangeOrderBookService {
                             log.debug("XT order book for {} (type: {}, group: {}): empty bids and asks, skipping", symbol, type, groupId);
                             return;
                         }
-//                        log.info("XT received order book for {} (type: {}, group: {}): {} bids, {} asks",
-//                                symbol, type, groupId, orderBook.getBids().size(), orderBook.getAsks().size());
+                        log.info("XT received order book for {} (type: {}, group: {}): {} bids, {} asks",
+                                symbol, type, groupId, orderBook.getBids().size(), orderBook.getAsks().size());
                         saveToRedis(orderBook);
                     } catch (Exception e) {
                         log.error("XT error processing WebSocket text message for group {} (type: {}): {}", groupId, type, e.getMessage(), e);
@@ -197,6 +230,8 @@ public class XTOrderBookService implements ExchangeOrderBookService {
                 public void onMessage(WebSocket webSocket, ByteString bytes) {
                     try {
                         String text = bytes.utf8();
+                        lastMessageTime = System.currentTimeMillis();
+                        messageReceived = true; // Mark message received
                         onMessage(webSocket, text);
                     } catch (Exception e) {
                         log.error("XT error processing WebSocket byte message for group {} (type: {}): {}", groupId, type, e.getMessage(), e);
@@ -207,6 +242,7 @@ public class XTOrderBookService implements ExchangeOrderBookService {
                 public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                     log.error("XT WebSocket error for group {} (type: {}, symbols: {}): {}", groupId, type, symbols, t.getMessage(), t);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
+                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
@@ -214,12 +250,24 @@ public class XTOrderBookService implements ExchangeOrderBookService {
                 public void onClosing(WebSocket webSocket, int code, String reason) {
                     log.warn("XT WebSocket for group {} (type: {}, symbols: {}): closing, code: {}, reason: {}", groupId, type, symbols, code, reason);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
+                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
                 @Override
                 public void onClosed(WebSocket webSocket, int code, String reason) {
                     log.warn("XT WebSocket for group {} (type: {}, symbols: {}): closed, code: {}, reason: {}", groupId, type, symbols, code, reason);
+                    stopPingScheduler(type, groupId);
+                }
+
+                private void stopPingScheduler(String type, int groupId) {
+                    Map<Integer, ScheduledFuture> schedules = pingSchedules.getOrDefault(type, new ConcurrentHashMap<>());
+                    ScheduledFuture<?> future = schedules.remove(groupId);
+                    if (future != null) {
+                        future.cancel(false);
+                        pingScheduler.shutdown();
+                        log.debug("XT WS for group {} (type: {}) ping scheduler stopped", groupId, type);
+                    }
                 }
             };
             okHttpClient.newWebSocket(request, listener);
