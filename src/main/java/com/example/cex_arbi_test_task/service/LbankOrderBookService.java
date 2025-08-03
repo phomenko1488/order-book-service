@@ -18,7 +18,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.*;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPInputStream;
 
@@ -35,6 +35,7 @@ public class LbankOrderBookService implements ExchangeOrderBookService {
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
     private final Map<String, OrderBook> localOrderBooks = new ConcurrentHashMap<>();
+    private final Map<String, Map<Integer, ScheduledFuture>> pingSchedules = new ConcurrentHashMap<>();
     private static final String EXCHANGE_NAME = "LBANK";
     private static final String TYPE = "SPOT";
     private static final int SYMBOLS_PER_STREAM = 100; // LBank allows multiple symbols per connection
@@ -42,6 +43,8 @@ public class LbankOrderBookService implements ExchangeOrderBookService {
     private static final DateTimeFormatter TS_FORMATTER = DateTimeFormatter
             .ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS")
             .withZone(ZoneId.of("UTC"));
+    private static final long PING_INTERVAL_SECONDS = 10; // Send pings every 10 seconds
+    private static final long PONG_TIMEOUT_SECONDS = 20; // Timeout for receiving pong
 
     /**
      * Initializes the service by fetching spot trading pairs and starting WebSocket connections.
@@ -110,9 +113,14 @@ public class LbankOrderBookService implements ExchangeOrderBookService {
         String wsKey = type + "_" + index;
         Request request = new Request.Builder().url(wsUrl).build();
         WebSocketListener listener = new WebSocketListener() {
+            private final ScheduledExecutorService pingScheduler = Executors.newSingleThreadScheduledExecutor();
+            private long lastPongTime = System.currentTimeMillis();
+            private String lastPingIdSent = null;
+            private boolean pongReceived = true; // Flag to track pong reception
+
             @Override
             public void onOpen(WebSocket webSocket, Response response) {
-//                log.info("LBank WebSocket for SPOT (index: {}, symbols: {}) connected", index, symbols);
+                log.info("LBank WebSocket for SPOT (index: {}, symbols: {}) connected", index, symbols);
                 for (String symbol : symbols) {
                     String formattedSymbol = symbol.replace("USDT", "").toLowerCase() + "_usdt";
                     String subscribeMessage = String.format(
@@ -122,6 +130,29 @@ public class LbankOrderBookService implements ExchangeOrderBookService {
                     log.debug("LBank sent subscribe message for SPOT (index: {}, symbol: {}): {}", index, symbol, subscribeMessage);
                 }
                 webSockets.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(index, webSocket);
+
+                // Schedule ping and pong timeout check
+                ScheduledFuture<?> pingFuture = pingScheduler.scheduleAtFixedRate(() -> {
+                    try {
+                        long currentTime = System.currentTimeMillis();
+                        // Check if pong was received within timeout
+                        if (currentTime - lastPongTime >= PONG_TIMEOUT_SECONDS * 1000 && !pongReceived) {
+                            log.warn("LBank WS for SPOT (index: {}) did not receive pong, initiating reconnect", index);
+                            webSocket.close(1000, "No pong received");
+                            return;
+                        }
+                        // Send ping
+                        String pingId = String.valueOf(currentTime);
+                        String pingMessage = String.format("{\"action\":\"ping\",\"ping\":\"%s\"}", pingId);
+                        webSocket.send(pingMessage);
+                        lastPingIdSent = pingId;
+                        pongReceived = false; // Expect a new pong
+                        log.debug("LBank sent ping for SPOT (index: {}): {}", index, pingMessage);
+                    } catch (Exception e) {
+                        log.error("LBank failed to send ping for SPOT (index: {}): {}", index, e.getMessage());
+                    }
+                }, PING_INTERVAL_SECONDS, PING_INTERVAL_SECONDS, TimeUnit.SECONDS);
+                pingSchedules.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(index, pingFuture);
             }
 
             @Override
@@ -132,17 +163,24 @@ public class LbankOrderBookService implements ExchangeOrderBookService {
                     if (message.containsKey("action")) {
                         String action = (String) message.get("action");
                         if ("pong".equals(action)) {
-//                            log.debug("LBank WS SPOT received pong: {}", message.get("pong"));
+                            String pongId = (String) message.get("pong");
+                            if (lastPingIdSent != null && lastPingIdSent.equals(pongId)) {
+                                lastPongTime = System.currentTimeMillis();
+                                pongReceived = true;
+                                log.debug("LBank WS SPOT received pong for pingId {}: {}", pongId, text);
+                            } else {
+                                log.warn("LBank WS SPOT received pong with unexpected pingId {}, expected {}", pongId, lastPingIdSent);
+                            }
                             return;
                         }
                         if ("ping".equals(action)) {
                             String pingId = (String) message.get("ping");
                             webSocket.send(String.format("{\"action\":\"pong\",\"pong\":\"%s\"}", pingId));
-//                            log.debug("LBank WS SPOT received ping, sent pong: {}", pingId);
+                            log.debug("LBank WS SPOT received ping, sent pong: {}", pingId);
                             return;
                         }
                         if ("subscribe".equals(action) && Boolean.TRUE.equals(message.get("result"))) {
-//                            log.info("LBank subscription confirmed for SPOT: {}", message.get("pair"));
+                            log.info("LBank subscription confirmed for SPOT: {}", message.get("pair"));
                             return;
                         }
                     }
@@ -156,8 +194,8 @@ public class LbankOrderBookService implements ExchangeOrderBookService {
                     }
                     String symbol = ((String) message.get("pair")).replace("_usdt", "").toUpperCase() + "USDT";
                     if (!symbols.contains(symbol)) {
-//                        log.warn("LBank received unexpected symbol {} for SPOT (index: {}), expected one of {}",
-//                                symbol, index, symbols);
+                        log.warn("LBank received unexpected symbol {} for SPOT (index: {}), expected one of {}",
+                                symbol, index, symbols);
                         return;
                     }
                     Map<String, Object> depth = (Map<String, Object>) message.get("depth");
@@ -175,8 +213,8 @@ public class LbankOrderBookService implements ExchangeOrderBookService {
                         log.debug("LBank order book for {} (type: SPOT, index: {}): empty bids and asks, skipping", symbol, index);
                         return;
                     }
-//                    log.info("LBank received order book for {} (type: SPOT, index: {}): {} bids, {} asks",
-//                            symbol, orderBook.getBids().size(), orderBook.getAsks().size(), index);
+                    log.info("LBank received order book for {} (type: SPOT, index: {}): {} bids, {} asks",
+                            symbol, orderBook.getBids().size(), orderBook.getAsks().size(), index);
                     saveToRedis(orderBook);
                 } catch (Exception e) {
                     log.error("LBank error processing WebSocket message for SPOT (index: {}): {}", index, e.getMessage());
@@ -198,6 +236,7 @@ public class LbankOrderBookService implements ExchangeOrderBookService {
             public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                 log.error("LBank WebSocket error for SPOT (index: {}): {}", index, t.getMessage(), t);
                 webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(index);
+                stopPingScheduler(type, index);
                 reconnect(symbols, type, index);
             }
 
@@ -205,12 +244,24 @@ public class LbankOrderBookService implements ExchangeOrderBookService {
             public void onClosing(WebSocket webSocket, int code, String reason) {
                 log.warn("LBank WebSocket for SPOT (index: {}) closing, code: {}, reason: {}", index, code, reason);
                 webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(index);
+                stopPingScheduler(type, index);
                 reconnect(symbols, type, index);
             }
 
             @Override
             public void onClosed(WebSocket webSocket, int code, String reason) {
                 log.warn("LBank WebSocket for SPOT (index: {}) closed, code: {}, reason: {}", index, code, reason);
+                stopPingScheduler(type, index);
+            }
+
+            private void stopPingScheduler(String type, int index) {
+                Map<Integer, ScheduledFuture> schedules = pingSchedules.getOrDefault(type, new ConcurrentHashMap<>());
+                ScheduledFuture<?> future = schedules.remove(index);
+                if (future != null) {
+                    future.cancel(false);
+                    pingScheduler.shutdown();
+                    log.debug("LBank WS for SPOT (index: {}) ping scheduler stopped", index);
+                }
             }
         };
         okHttpClient.newWebSocket(request, listener);

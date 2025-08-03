@@ -54,6 +54,11 @@ public class BingXOrderBookService implements ExchangeOrderBookService {
             for (int i = 0; i < symbolGroups.size(); i++) {
                 int groupId = i;
                 subscribeToSymbols(symbolGroups.get(groupId), type, groupId);
+                try {
+                    Thread.sleep(300);
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
             }
         });
     }
@@ -122,46 +127,61 @@ public class BingXOrderBookService implements ExchangeOrderBookService {
                 }
 
                 @Override
+                public void onMessage(WebSocket webSocket, String text) {
+                    try {
+                        log.debug("BingX received string WebSocket message for group {} (type: {}): {}", groupId, type, text);
+                        Map<String, Object> message = objectMapper.readValue(text, Map.class);
+                        if (message.containsKey("ping") && "ping".equals(message.get("ping"))) {
+                            try {
+                                webSocket.send("{\"pong\":\"pong\"}");
+                                log.debug("BingX WS group {} (type: {}) received ping, sent pong", groupId, type);
+                            } catch (Exception e) {
+                                log.error("BingX WS group {} (type: {}) failed to send pong: {}", groupId, type, e.getMessage());
+                            }
+                            return;
+                        }
+                        // Игнорируем другие текстовые сообщения, так как данные приходят в GZIP формате
+                    } catch (Exception e) {
+                        log.error("BingX error processing string WebSocket message for group {} (type: {}): {}", groupId, type, text, e);
+                    }
+                }
+
+                @Override
                 public void onMessage(WebSocket webSocket, ByteString bytes) {
                     try {
                         String text = decompressGzip(bytes);
-//                        log.debug("BingX received WebSocket message for group {} (type: {}): {}", groupId, type, text);
+//        log.debug("BingX received WebSocket message for group {} (type: {}): {}", groupId, type, text);
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
                         if (!message.containsKey("dataType") || !message.containsKey("data")) {
-//                            log.debug("BingX received non-data message for group {} (type: {}): {}", groupId, type, text);
+//            log.debug("BingX received non-data message for group {} (type: {}): {}", groupId, type, text);
                             return;
                         }
 
                         String dataType = (String) message.get("dataType");
                         if (!dataType.contains("depth")) {
-//                            log.debug("BingX received non-depth message for group {} (type: {}): {}", groupId, type, text);
+//            log.debug("BingX received non-depth message for group {} (type: {}): {}", groupId, type, text);
                             return;
                         }
 
                         String symbol = dataType.split("@")[0].replace("-", "").toUpperCase();
                         if (!symbols.contains(symbol)) {
-//                            log.warn("BingX received unexpected symbol {} for group {} (type: {}), expected one of {}",
-//                                    symbol, groupId, type, symbols);
+//            log.warn("BingX received unexpected symbol {} for group {} (type: {}), expected one of {}",
+//                    symbol, groupId, type, symbols);
                             return;
                         }
 
                         Map<String, Object> data = (Map<String, Object>) message.get("data");
                         OrderBook orderBook = parseOrderBook(data, symbol, type, ((Number) data.getOrDefault("T", System.currentTimeMillis())).longValue());
                         if (orderBook.getBids().isEmpty() && orderBook.getAsks().isEmpty()) {
-//                            log.debug("BingX order book for {} (type: {}, group {}): empty bids and asks", symbol, type, groupId);
+//            log.debug("BingX order book for {} (type: {}, group {}): empty bids and asks", symbol, type, groupId);
                             return;
                         }
-//                        log.info("BingX received order book for {} (type: {}, group {}): {} bids, {} asks",
-//                                symbol, type, groupId, orderBook.getBids().size(), orderBook.getAsks().size());
+//        log.info("BingX received order book for {} (type: {}, group {}): {} bids, {} asks",
+//                symbol, type, groupId, orderBook.getBids().size(), orderBook.getAsks().size());
                         saveToRedis(orderBook);
                     } catch (Exception e) {
                         log.error("BingX error processing WebSocket message for group {} (type: {}): {}", groupId, type, e.getMessage(), e);
                     }
-                }
-
-                @Override
-                public void onMessage(WebSocket webSocket, String text) {
-                    log.debug("BingX received string WebSocket message for group {} (type: {}): {}", groupId, type, text);
                 }
 
                 @Override

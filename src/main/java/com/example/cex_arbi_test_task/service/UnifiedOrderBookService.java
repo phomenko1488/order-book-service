@@ -3,24 +3,28 @@ package com.example.cex_arbi_test_task.service;
 import com.example.cex_arbi_test_task.model.OrderBook;
 import com.example.cex_arbi_test_task.model.TokenType;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.log4j.Log4j2;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import jakarta.annotation.PostConstruct;
+
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
 
 @Service
 @RequiredArgsConstructor
-@Slf4j
+@Log4j2
 public class UnifiedOrderBookService {
     private final BackpackOrderBookService backpackService;
     private final BinanceOrderBookService binanceService;
     private final BingXOrderBookService bingXService;
     private final BitgetOrderBookService bitgetService;
-    private final BitMartOrderBookService bitMartService;
+    //    private final BitMartOrderBookService bitMartService;
 //    private final BitmaxOrderBookService bitmaxService;
     private final BitrueOrderBookService bitrueService;
     private final BybitOrderBookService bybitService;
@@ -44,8 +48,7 @@ public class UnifiedOrderBookService {
         exchangeServices.put("Backpack", backpackService);
         exchangeServices.put("BingX", bingXService);
         exchangeServices.put("Bitget", bitgetService);
-        exchangeServices.put("BitMart", bitMartService);
-//        exchangeServices.put("Bitmax", bitmaxService);
+//        exchangeServices.put("BitMart", bitMartService);
         exchangeServices.put("Bitrue", bitrueService);
         exchangeServices.put("Bybit", bybitService);
         exchangeServices.put("CoinEx", coinExService);
@@ -62,8 +65,7 @@ public class UnifiedOrderBookService {
         symbolsPerStreamMap.put("Backpack", 1);
         symbolsPerStreamMap.put("BingX", 10);
         symbolsPerStreamMap.put("Bitget", 10);
-        symbolsPerStreamMap.put("BitMart", 10);
-//        symbolsPerStreamMap.put("Bitmax", 10);
+//        symbolsPerStreamMap.put("BitMart", 10);
         symbolsPerStreamMap.put("Bitrue", 25);
         symbolsPerStreamMap.put("Bybit", 10);
         symbolsPerStreamMap.put("CoinEx", 10);
@@ -77,9 +79,13 @@ public class UnifiedOrderBookService {
         symbolsPerStreamMap.put("XT", 10);
 
         // Инициализация всех сервисов
+        ExecutorService executorService = Executors.newCachedThreadPool();
         exchangeServices.forEach((exchangeName, service) -> {
             if (service != null) {
-                service.init();
+                executorService.execute(()->{
+                    service.init();
+                    log.info("{} successfully inited", exchangeName);
+                });
             }
         });
     }

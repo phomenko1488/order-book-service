@@ -66,6 +66,7 @@ JAVA_OPTS: "-Xmx2g -Xms1g -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:+HeapDumpOnO
 
 - `REDIS_HOST` — адрес Redis (по умолчанию: `redis` в docker-compose)
 - `REDIS_PORT` — порт Redis (по умолчанию: `6379`)
+- `JAVA_OPTS` — настройки JVM для ограничения памяти
 
 ## Структура docker-compose
 

@@ -12,7 +12,7 @@ import org.springframework.stereotype.Service;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.*;
 import java.util.stream.Collectors;
 
 @Service
@@ -24,9 +24,12 @@ public class BackpackOrderBookService implements ExchangeOrderBookService {
     private final OkHttpClient okHttpClient;
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
+    private final Map<String, Map<Integer, ScheduledFuture>> pingSchedules = new ConcurrentHashMap<>();
     private static final String EXCHANGE_NAME = "BACKPACK";
     private static final String SPOT_TYPE = "SPOT";
     private static final int SYMBOLS_PER_STREAM = 1;
+    private static final long PING_INTERVAL_SECONDS = 20; // Backpack recommends <30 seconds
+    private static final long MESSAGE_TIMEOUT_SECONDS = 30; // Timeout for receiving any message
 
     @Override
     public void init() {
@@ -49,6 +52,11 @@ public class BackpackOrderBookService implements ExchangeOrderBookService {
             for (int i = 0; i < symbolGroups.size(); i++) {
                 int groupId = i;
                 subscribeToSymbols(symbolGroups.get(groupId), type, groupId);
+                try {
+                    Thread.sleep(300);
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
             }
         });
     }
@@ -82,13 +90,16 @@ public class BackpackOrderBookService implements ExchangeOrderBookService {
             return new ArrayList<>();
         }
     }
-
     @Override
     public void subscribeToSymbols(List<String> symbols, String type, int groupId) {
         String wsUrl = "wss://ws.backpack.exchange";
         try {
             Request request = new Request.Builder().url(wsUrl).build();
-            WebSocket webSocket = okHttpClient.newWebSocket(request, new WebSocketListener() {
+            WebSocketListener listener = new WebSocketListener() {
+                private final ScheduledExecutorService pingScheduler = Executors.newSingleThreadScheduledExecutor();
+                private long lastMessageTime = System.currentTimeMillis();
+                private boolean messageReceived = true; // Flag to track message reception
+
                 @Override
                 public void onOpen(WebSocket webSocket, Response response) {
                     log.info("Backpack WebSocket for group {} (type: {}, first symbol: {}) connected", groupId, type, symbols.get(0));
@@ -97,41 +108,63 @@ public class BackpackOrderBookService implements ExchangeOrderBookService {
                                     .map(symbol -> String.format("\"depth.%s\"", symbol.replace("USDT", "_USDT").replace("USDC", "_USDC")))
                                     .collect(Collectors.joining(",")));
                     webSocket.send(subscribeMessage);
-//                    log.debug("Backpack sent subscribe message for group {} (type: {}): {}", groupId, type, subscribeMessage);
+                    log.debug("Backpack sent subscribe message for group {} (type: {}): {}", groupId, type, subscribeMessage);
                     webSockets.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, webSocket);
+
+                    // Schedule ping and message timeout check
+                    ScheduledFuture<?> pingFuture = pingScheduler.scheduleAtFixedRate(() -> {
+                        try {
+                            long currentTime = System.currentTimeMillis();
+                            // Check if any message was received within timeout
+                            if (currentTime - lastMessageTime >= MESSAGE_TIMEOUT_SECONDS * 1000 && !messageReceived) {
+                                log.warn("Backpack WS for group {} (type: {}) did not receive any message, initiating reconnect", groupId, type);
+                                webSocket.close(1000, "No messages received");
+                                return;
+                            }
+                            // Send ping
+                            webSocket.send("{\"op\":\"ping\"}");
+                            messageReceived = false; // Expect a server ping or data message
+                            log.debug("Backpack sent ping for group {} (type: {})", groupId, type);
+                        } catch (Exception e) {
+                            log.error("Backpack failed to send ping for group {} (type: {}): {}", groupId, type, e.getMessage());
+                        }
+                    }, PING_INTERVAL_SECONDS, PING_INTERVAL_SECONDS, TimeUnit.SECONDS);
+                    pingSchedules.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, pingFuture);
                 }
 
                 @Override
                 public void onMessage(WebSocket webSocket, String text) {
                     try {
 //                        log.debug("Backpack received WebSocket message for group {} (type: {}): {}", groupId, type, text);
+                        lastMessageTime = System.currentTimeMillis();
+                        messageReceived = true; // Mark message received
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
-                        if (message.containsKey("op") && "ping".equals(message.get("op"))) {
+                        if (text.contains("ping")) {
                             webSocket.send("{\"op\":\"pong\"}");
-//                            log.debug("Backpack WS group {} (type: {}) received ping, sent pong", groupId, type);
+                            log.debug("Backpack WS group {} (type: {}) received ping, sent pong", groupId, type);
                             return;
                         }
                         if (!message.containsKey("data")) {
-//                            log.debug("Backpack received non-data message for group {} (type: {}): {}", groupId, type, text);
+                            log.debug("Backpack received non-data message for group {} (type: {}): {}", groupId, type, text);
                             return;
                         }
 
                         Map<String, Object> data = (Map<String, Object>) message.get("data");
                         String symbol = (String) data.get("s");
                         if (symbol == null) {
-//                            log.warn("Backpack received message with null symbol for group {} (type: {}): {}", groupId, type, text);
+                            log.warn("Backpack received message with null symbol for group {} (type: {}): {}", groupId, type, text);
                             return;
                         }
                         String normalizedSymbol = symbol.replace("_", "").toUpperCase();
                         if (!symbols.contains(normalizedSymbol)) {
-//                            log.warn("Backpack received unexpected symbol {} for group {} (type: {}), expected one of {}",
-//                                    normalizedSymbol, groupId, type, symbols);
+                            log.warn("Backpack received unexpected symbol {} for group {} (type: {}), expected one of {}",
+                                    normalizedSymbol, groupId, type, symbols);
                             return;
                         }
 
                         OrderBook orderBook = parseOrderBook(data, normalizedSymbol, type, ((Number) data.getOrDefault("T", System.currentTimeMillis() * 1000)).longValue());
                         if (orderBook.getBids().isEmpty() && orderBook.getAsks().isEmpty()) {
-//                            log.debug("Backpack order book for {} (type: {}, group {}): empty bids and asks", normalizedSymbol, type, groupId);
+                            log.debug("Backpack order book for {} (type: {}, group {}): empty bids and asks", normalizedSymbol, type, groupId);
                             return;
                         }
 //                        log.info("Backpack received order book for {} (type: {}, group {}): {} bids, {} asks",
@@ -146,6 +179,7 @@ public class BackpackOrderBookService implements ExchangeOrderBookService {
                 public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                     log.error("Backpack WebSocket error for group {} (type: {}): {}", groupId, type, t.getMessage(), t);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
+                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
@@ -153,14 +187,27 @@ public class BackpackOrderBookService implements ExchangeOrderBookService {
                 public void onClosing(WebSocket webSocket, int code, String reason) {
                     log.warn("Backpack WebSocket for group {} (type: {}) closing, code: {}, reason: {}", groupId, type, code, reason);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
+                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
                 @Override
                 public void onClosed(WebSocket webSocket, int code, String reason) {
                     log.warn("Backpack WebSocket for group {} (type: {}) closed, code: {}, reason: {}", groupId, type, code, reason);
+                    stopPingScheduler(type, groupId);
                 }
-            });
+
+                private void stopPingScheduler(String type, int groupId) {
+                    Map<Integer, ScheduledFuture> schedules = pingSchedules.getOrDefault(type, new ConcurrentHashMap<>());
+                    ScheduledFuture<?> future = schedules.remove(groupId);
+                    if (future != null) {
+                        future.cancel(false);
+                        pingScheduler.shutdown();
+                        log.debug("Backpack WS for group {} (type: {}) ping scheduler stopped", groupId, type);
+                    }
+                }
+            };
+            okHttpClient.newWebSocket(request, listener);
         } catch (Exception e) {
             log.error("Backpack failed to start WebSocket for group {} (type: {}): {}", groupId, type, e.getMessage());
             reconnect(symbols, type, groupId);
