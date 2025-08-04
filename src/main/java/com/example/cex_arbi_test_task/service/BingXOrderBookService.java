@@ -30,13 +30,13 @@ public class BingXOrderBookService implements ExchangeOrderBookService {
     private static final String EXCHANGE_NAME = "BINGX";
     private static final String SPOT_TYPE = "SPOT";
     private static final String FUTURES_TYPE = "FUTURES";
-    private static final int SYMBOLS_PER_STREAM = 1;
+    private static final int SYMBOLS_PER_STREAM = 25;
 
     @Override
     public void init() {
         log.info("Initializing BingXOrderBookService");
         Map<String, List<String>> symbolsByType = new HashMap<>();
-        symbolsByType.put(SPOT_TYPE, getAllSupportedTokens(SPOT_TYPE));
+//        symbolsByType.put(SPOT_TYPE, getAllSupportedTokens(SPOT_TYPE));
         symbolsByType.put(FUTURES_TYPE, getAllSupportedTokens(FUTURES_TYPE));
 
         symbolsByType.forEach((type, symbols) -> {
@@ -51,7 +51,7 @@ public class BingXOrderBookService implements ExchangeOrderBookService {
             log.info("BingX {}: Created {} symbol groups, first symbol: {}", type, symbolGroups.size(),
                     symbolGroups.isEmpty() ? "none" : symbolGroups.get(0).get(0));
 
-            for (int i = 0; i < symbolGroups.size(); i++) {
+            for (int i = 0; i < 2; i++) {
                 int groupId = i;
                 subscribeToSymbols(symbolGroups.get(groupId), type, groupId);
                 try {
@@ -150,6 +150,11 @@ public class BingXOrderBookService implements ExchangeOrderBookService {
                 public void onMessage(WebSocket webSocket, ByteString bytes) {
                     try {
                         String text = decompressGzip(bytes);
+                        if (text.contains("Ping")){
+                            log.debug("BingX WS group {} (type: {}) received ping {}, sent pong", groupId, type,text);
+                            webSocket.send("Pong");
+                            return;
+                        }
 //        log.debug("BingX received WebSocket message for group {} (type: {}): {}", groupId, type, text);
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
                         if (!message.containsKey("dataType") || !message.containsKey("data")) {
@@ -206,6 +211,11 @@ public class BingXOrderBookService implements ExchangeOrderBookService {
         } catch (Exception e) {
             log.error("BingX failed to start WebSocket for group {} (type: {}): {}", groupId, type, e.getMessage());
             reconnect(symbols, type, groupId);
+        }
+        try {
+            Thread.sleep(300);
+        } catch (InterruptedException e) {
+            throw new RuntimeException(e);
         }
     }
 

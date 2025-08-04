@@ -24,13 +24,9 @@ public class BackpackOrderBookService implements ExchangeOrderBookService {
     private final OkHttpClient okHttpClient;
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
-    private final Map<String, Map<Integer, ScheduledFuture>> pingSchedules = new ConcurrentHashMap<>();
     private static final String EXCHANGE_NAME = "BACKPACK";
     private static final String SPOT_TYPE = "SPOT";
     private static final int SYMBOLS_PER_STREAM = 1;
-    private static final long PING_INTERVAL_SECONDS = 20; // Backpack recommends <30 seconds
-    private static final long MESSAGE_TIMEOUT_SECONDS = 30; // Timeout for receiving any message
-
     @Override
     public void init() {
         log.info("Initializing BackpackOrderBookService");
@@ -96,10 +92,6 @@ public class BackpackOrderBookService implements ExchangeOrderBookService {
         try {
             Request request = new Request.Builder().url(wsUrl).build();
             WebSocketListener listener = new WebSocketListener() {
-                private final ScheduledExecutorService pingScheduler = Executors.newSingleThreadScheduledExecutor();
-                private long lastMessageTime = System.currentTimeMillis();
-                private boolean messageReceived = true; // Flag to track message reception
-
                 @Override
                 public void onOpen(WebSocket webSocket, Response response) {
                     log.info("Backpack WebSocket for group {} (type: {}, first symbol: {}) connected", groupId, type, symbols.get(0));
@@ -110,34 +102,12 @@ public class BackpackOrderBookService implements ExchangeOrderBookService {
                     webSocket.send(subscribeMessage);
                     log.debug("Backpack sent subscribe message for group {} (type: {}): {}", groupId, type, subscribeMessage);
                     webSockets.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, webSocket);
-
-                    // Schedule ping and message timeout check
-                    ScheduledFuture<?> pingFuture = pingScheduler.scheduleAtFixedRate(() -> {
-                        try {
-                            long currentTime = System.currentTimeMillis();
-                            // Check if any message was received within timeout
-                            if (currentTime - lastMessageTime >= MESSAGE_TIMEOUT_SECONDS * 1000 && !messageReceived) {
-                                log.warn("Backpack WS for group {} (type: {}) did not receive any message, initiating reconnect", groupId, type);
-                                webSocket.close(1000, "No messages received");
-                                return;
-                            }
-                            // Send ping
-                            webSocket.send("{\"op\":\"ping\"}");
-                            messageReceived = false; // Expect a server ping or data message
-                            log.debug("Backpack sent ping for group {} (type: {})", groupId, type);
-                        } catch (Exception e) {
-                            log.error("Backpack failed to send ping for group {} (type: {}): {}", groupId, type, e.getMessage());
-                        }
-                    }, PING_INTERVAL_SECONDS, PING_INTERVAL_SECONDS, TimeUnit.SECONDS);
-                    pingSchedules.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, pingFuture);
                 }
 
                 @Override
                 public void onMessage(WebSocket webSocket, String text) {
                     try {
-//                        log.debug("Backpack received WebSocket message for group {} (type: {}): {}", groupId, type, text);
-                        lastMessageTime = System.currentTimeMillis();
-                        messageReceived = true; // Mark message received
+                        log.debug("Backpack received WebSocket message for group {} (type: {}): {}", groupId, type, text);
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
                         if (text.contains("ping")) {
                             webSocket.send("{\"op\":\"pong\"}");
@@ -179,7 +149,6 @@ public class BackpackOrderBookService implements ExchangeOrderBookService {
                 public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                     log.error("Backpack WebSocket error for group {} (type: {}): {}", groupId, type, t.getMessage(), t);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
-                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
@@ -187,25 +156,14 @@ public class BackpackOrderBookService implements ExchangeOrderBookService {
                 public void onClosing(WebSocket webSocket, int code, String reason) {
                     log.warn("Backpack WebSocket for group {} (type: {}) closing, code: {}, reason: {}", groupId, type, code, reason);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
-                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
                 @Override
                 public void onClosed(WebSocket webSocket, int code, String reason) {
                     log.warn("Backpack WebSocket for group {} (type: {}) closed, code: {}, reason: {}", groupId, type, code, reason);
-                    stopPingScheduler(type, groupId);
                 }
 
-                private void stopPingScheduler(String type, int groupId) {
-                    Map<Integer, ScheduledFuture> schedules = pingSchedules.getOrDefault(type, new ConcurrentHashMap<>());
-                    ScheduledFuture<?> future = schedules.remove(groupId);
-                    if (future != null) {
-                        future.cancel(false);
-                        pingScheduler.shutdown();
-                        log.debug("Backpack WS for group {} (type: {}) ping scheduler stopped", groupId, type);
-                    }
-                }
             };
             okHttpClient.newWebSocket(request, listener);
         } catch (Exception e) {

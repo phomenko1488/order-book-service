@@ -1,0 +1,75 @@
+version: '3.8'
+
+services:
+  # Prometheus для мониторинга
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: cex_arbi_prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--storage.tsdb.retention.time=200h'
+      - '--web.enable-lifecycle'
+    restart: unless-stopped
+    networks:
+      - cex_arbi_monitoring_network
+
+  # Grafana для визуализации
+  grafana:
+    image: grafana/grafana:latest
+    container_name: cex_arbi_grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards
+      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources
+    restart: unless-stopped
+    networks:
+      - cex_arbi_monitoring_network
+
+  # Redis Exporter для мониторинга Redis
+  redis-exporter:
+    image: oliver006/redis_exporter:latest
+    container_name: cex_arbi_redis_exporter
+    environment:
+      - REDIS_ADDR=redis://cex_arbi_redis:6379
+      - REDIS_PASSWORD=582398e8811b1df32fd8d3b0c526539e
+    ports:
+      - "9121:9121"
+    restart: unless-stopped
+    networks:
+      - cex_arbi_monitoring_network
+    depends_on:
+      - redis
+
+  # Redis (если не запущен в основном compose)
+  redis:
+    image: redis:7-alpine
+    container_name: cex_arbi_redis_monitoring
+    ports:
+      - "6380:6379"
+    command: redis-server --requirepass 582398e8811b1df32fd8d3b0c526539e
+    volumes:
+      - redis_monitoring_data:/data
+    restart: unless-stopped
+    networks:
+      - cex_arbi_monitoring_network
+
+volumes:
+  prometheus_data:
+  grafana_data:
+  redis_monitoring_data:
+
+networks:
+  cex_arbi_monitoring_network:
+    driver: bridge 

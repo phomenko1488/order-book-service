@@ -114,7 +114,7 @@ public class BinanceOrderBookService implements ExchangeOrderBookService {
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
 
                         // Обработка пинг-фрейма от Binance
-                        if (message.containsKey("ping")) {
+                        if (text.contains("ping")) {
                             try {
                                 String pongMessage = "{\"pong\":" + message.get("ping") + "}";
                                 webSocket.send(pongMessage);
@@ -140,8 +140,8 @@ public class BinanceOrderBookService implements ExchangeOrderBookService {
 
                         String symbol = stream.split("@")[0].toUpperCase();
                         OrderBook orderBook = parseOrderBook(dataMap, symbol, type);
-//        log.info("Binance received order book for {} (type: {}, group {}): {} bids, {} asks",
-//                symbol, type, groupId, orderBook.getBids().size(), orderBook.getAsks().size());
+                        log.info("Binance received order book for {} (type: {}, group {}): {} bids, {} asks",
+                                symbol, type, groupId, orderBook.getBids().size(), orderBook.getAsks().size());
                         saveToRedis(orderBook);
                     } catch (Exception e) {
                         log.error("Binance error processing WebSocket message for {} group {}: {}", type, groupId, e.getMessage(), e);
@@ -210,9 +210,9 @@ public class BinanceOrderBookService implements ExchangeOrderBookService {
                     orderBook.getType(),
                     orderBook.getSymbol().replace("USDT", ""));
             redisTemplate.opsForValue().set(key, orderBook);
-//            log.debug("Binance order book for {} (type: {}) saved to Redis", orderBook.getSymbol(), orderBook.getType());
+            log.info("Binance order book for {} (type: {}) saved to Redis with key: {}", orderBook.getSymbol(), orderBook.getType(), key);
         } catch (Exception e) {
-            log.error("Binance failed to save order book for {} (type: {}): {}", orderBook.getSymbol(), orderBook.getType(), e.getMessage());
+            log.error("Binance failed to save order book for {} (type: {}): {}", orderBook.getSymbol(), orderBook.getType(), e.getMessage(), e);
         }
     }
 

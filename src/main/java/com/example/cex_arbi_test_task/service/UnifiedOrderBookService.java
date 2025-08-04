@@ -14,72 +14,33 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 @Service
 @RequiredArgsConstructor
 @Log4j2
 public class UnifiedOrderBookService {
-    private final BackpackOrderBookService backpackService;
-    private final BinanceOrderBookService binanceService;
-    private final BingXOrderBookService bingXService;
-    private final BitgetOrderBookService bitgetService;
-    //    private final BitMartOrderBookService bitMartService;
-//    private final BitmaxOrderBookService bitmaxService;
-    private final BitrueOrderBookService bitrueService;
-    private final BybitOrderBookService bybitService;
-    private final CoinExOrderBookService coinExService;
-    private final GateIOOrderBookService gateIOService;
-    private final HuobiOrderBookService huobiService;
-    private final KucoinOrderBookService kucoinService;
-    private final LbankOrderBookService lbankService;
-    private final MEXCOrderBookService mexcService;
-    private final OKXOrderBookService okxService;
-    private final PoloniexOrderBookService poloniexService;
-    private final XTOrderBookService xtService;
-
-    private final Map<String, ExchangeOrderBookService> exchangeServices = new ConcurrentHashMap<>();
+    private final Map<String, ExchangeOrderBookService> exchangeServices;
+    private final Map<String, Integer> symbolsPerStreamMap;
     private final Map<String, Map<String, Set<String>>> activePairs = new ConcurrentHashMap<>();
-    private final Map<String, Integer> symbolsPerStreamMap = new ConcurrentHashMap<>();
 
     @PostConstruct
     public void init() {
-        exchangeServices.put("Binance", binanceService);
-        exchangeServices.put("Backpack", backpackService);
-        exchangeServices.put("BingX", bingXService);
-        exchangeServices.put("Bitget", bitgetService);
-//        exchangeServices.put("BitMart", bitMartService);
-        exchangeServices.put("Bitrue", bitrueService);
-        exchangeServices.put("Bybit", bybitService);
-        exchangeServices.put("CoinEx", coinExService);
-        exchangeServices.put("Gate.io", gateIOService);
-        exchangeServices.put("Huobi", huobiService);
-        exchangeServices.put("KuCoin", kucoinService);
-        exchangeServices.put("LBank", lbankService);
-        exchangeServices.put("MEXC", mexcService);
-        exchangeServices.put("OKX", okxService);
-        exchangeServices.put("Poloniex", poloniexService);
-        exchangeServices.put("XT", xtService);
-
-        symbolsPerStreamMap.put("Binance", 10);
-        symbolsPerStreamMap.put("Backpack", 1);
-        symbolsPerStreamMap.put("BingX", 10);
-        symbolsPerStreamMap.put("Bitget", 10);
-//        symbolsPerStreamMap.put("BitMart", 10);
-        symbolsPerStreamMap.put("Bitrue", 25);
-        symbolsPerStreamMap.put("Bybit", 10);
-        symbolsPerStreamMap.put("CoinEx", 10);
-        symbolsPerStreamMap.put("Gate.io", 1);
-        symbolsPerStreamMap.put("Huobi", 10);
-        symbolsPerStreamMap.put("KuCoin", 100);
-        symbolsPerStreamMap.put("LBank", 100);
-        symbolsPerStreamMap.put("MEXC", 1);
-        symbolsPerStreamMap.put("OKX", 10);
-        symbolsPerStreamMap.put("Poloniex", 1);
-        symbolsPerStreamMap.put("XT", 10);
-
+        log.info("Инициализация UnifiedOrderBookService с биржами: {}", exchangeServices.keySet());
+        
         // Инициализация всех сервисов
-        ExecutorService executorService = Executors.newCachedThreadPool();
+        ThreadPoolExecutor executorService = new ThreadPoolExecutor(
+            2, // core pool size
+            10, // maximum pool size
+            60L, // keep alive time
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(50), // bounded queue
+            new ThreadPoolExecutor.CallerRunsPolicy() // rejection policy
+        );
+        
         exchangeServices.forEach((exchangeName, service) -> {
             if (service != null) {
                 executorService.execute(()->{

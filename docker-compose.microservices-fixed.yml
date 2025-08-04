@@ -1,0 +1,265 @@
+services:
+  # Redis для всех сервисов
+  redis:
+    image: redis:7-alpine
+    container_name: cex_arbi_redis
+    ports:
+      - "6379:6379"
+    command: redis-server --requirepass 582398e8811b1df32fd8d3b0c526539e
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+    networks:
+      - cex_arbi_network
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "582398e8811b1df32fd8d3b0c526539e", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # Binance сервис
+  binance-service:
+    build: .
+    container_name: cex_arbi_binance
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JAVA_OPTS=-Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=4 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
+    command: ["BINANCE"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - cex_arbi_network
+
+  # KuCoin сервис
+  kucoin-service:
+    build: .
+    container_name: cex_arbi_kucoin
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JAVA_OPTS=-Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=4 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
+    command: ["KUCOIN"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - cex_arbi_network
+
+  # LBank сервис
+  lbank-service:
+    build: .
+    container_name: cex_arbi_lbank
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JAVA_OPTS=-Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=4 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
+    command: ["LBANK"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - cex_arbi_network
+
+  # Gate.io сервис
+  gateio-service:
+    build: .
+    container_name: cex_arbi_gateio
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JAVA_OPTS=-Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=4 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
+    command: ["GATEIO"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - cex_arbi_network
+
+  # BingX сервис
+  bingx-service:
+    build: .
+    container_name: cex_arbi_bingx
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JAVA_OPTS=-Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=4 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
+    command: ["BINGX"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - cex_arbi_network
+
+  # Backpack сервис
+  backpack-service:
+    build: .
+    container_name: cex_arbi_backpack
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JAVA_OPTS=-Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=4 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
+    command: ["BACKPACK"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - cex_arbi_network
+
+  # MEXC сервис
+  mexc-service:
+    build: .
+    container_name: cex_arbi_mexc
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JAVA_OPTS=-Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=4 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
+    command: ["MEXC"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - cex_arbi_network
+
+  # OKX сервис
+  okx-service:
+    build: .
+    container_name: cex_arbi_okx
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JAVA_OPTS=-Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=4 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
+    command: ["OKX"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - cex_arbi_network
+
+  # Poloniex сервис
+  poloniex-service:
+    build: .
+    container_name: cex_arbi_poloniex
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JAVA_OPTS=-Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=4 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
+    command: ["POLONIEX"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - cex_arbi_network
+
+  # XT сервис
+  xt-service:
+    build: .
+    container_name: cex_arbi_xt
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JAVA_OPTS=-Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=4 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
+    command: ["XT"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - cex_arbi_network
+
+  # Huobi сервис
+  huobi-service:
+    build: .
+    container_name: cex_arbi_huobi
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JAVA_OPTS=-Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=4 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
+    command: ["HUOBI"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - cex_arbi_network
+
+  # CoinEx сервис
+  coinex-service:
+    build: .
+    container_name: cex_arbi_coinex
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JAVA_OPTS=-Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=4 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
+    command: ["COINEX"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - cex_arbi_network
+
+  # Bybit сервис
+  bybit-service:
+    build: .
+    container_name: cex_arbi_bybit
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JAVA_OPTS=-Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=4 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
+    command: ["BYBIT"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - cex_arbi_network
+
+  # Bitrue сервис
+  bitrue-service:
+    build: .
+    container_name: cex_arbi_bitrue
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JAVA_OPTS=-Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=4 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
+    command: ["BITRUE"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - cex_arbi_network
+
+  # Bitget сервис
+  bitget-service:
+    build: .
+    container_name: cex_arbi_bitget
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JAVA_OPTS=-Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=4 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
+    command: ["BITGET"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - cex_arbi_network
+
+volumes:
+  redis_data:
+
+networks:
+  cex_arbi_network:
+    driver: bridge 

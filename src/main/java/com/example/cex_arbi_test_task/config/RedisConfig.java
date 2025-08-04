@@ -49,10 +49,10 @@ public class RedisConfig {
 
         // Configure connection pool
         GenericObjectPoolConfig<StatefulConnection<?, ?>> poolConfig = new GenericObjectPoolConfig<>();
-        poolConfig.setMaxTotal(20); // Reduced to avoid overwhelming Redis
-        poolConfig.setMaxIdle(8);
-        poolConfig.setMinIdle(2);
-        poolConfig.setMaxWait(Duration.ofSeconds(2));
+        poolConfig.setMaxTotal(1000000); // Reduced to avoid overwhelming Redis
+//        poolConfig.setMaxIdle(8);
+//        poolConfig.setMinIdle(2);
+//        poolConfig.setMaxWait(Duration.ofSeconds(2));
         poolConfig.setTestOnBorrow(true);
         poolConfig.setTestOnReturn(false); // Reduce overhead
         poolConfig.setTestWhileIdle(true);

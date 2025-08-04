@@ -1,0 +1,47 @@
+version: '3.8'
+
+services:
+  # Redis для тестирования
+  redis:
+    image: redis:7-alpine
+    container_name: cex_arbi_redis_single
+    ports:
+      - "6379:6379"
+    command: redis-server --requirepass 582398e8811b1df32fd8d3b0c526539e
+    volumes:
+      - redis_single_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "582398e8811b1df32fd8d3b0c526539e", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # Сервис биржи (заменяется аргументом)
+  exchange-service:
+    build: .
+    container_name: cex_arbi_single
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JAVA_OPTS=-Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=4 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
+    command: ["${EXCHANGE:-BINANCE}"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - cex_arbi_single_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/actuator/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+volumes:
+  redis_single_data:
+
+networks:
+  cex_arbi_single_network:
+    driver: bridge 

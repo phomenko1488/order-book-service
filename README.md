@@ -1,102 +1,307 @@
-# ARBHUB-Orderbook
+# CEX Arbitrage Test Task
 
 ## Описание
+Приложение для мониторинга стаканов заявок на различных криптобиржах с поддержкой множественных WebSocket-соединений.
 
-Этот проект — Spring Boot приложение для агрегации и отслеживания ордербуков различных криптовалютных бирж с использованием Redis для хранения данных. 
+## Архитектура
 
-## Быстрый старт через Docker Compose
+### Микросервисная архитектура (рекомендуется)
+Для решения проблемы перегрузки одного приложения множественными WebSocket-соединениями реализована **микросервисная архитектура**:
 
-1. Убедитесь, что у вас установлены [Docker](https://www.docker.com/) и [Docker Compose](https://docs.docker.com/compose/).
-2. Клонируйте репозиторий и перейдите в папку проекта.
-3. Создать сеть: docker network create service-network (требуется запустить только один раз)
-4. Соберите и запустите сервисы:
+- **Каждая биржа работает в отдельном Docker контейнере**
+- **Общий Redis** для хранения данных ордербуков
+- **Изолированные ресурсы** для каждого сервиса
+- **Масштабируемость** - можно запускать только нужные биржи
 
+### Монолитная архитектура (для тестирования)
+Для тестирования отдельных бирж можно использовать монолитную архитектуру с одной биржей.
+
+## Быстрый старт
+
+### Использование Makefile (рекомендуется)
 ```bash
-docker-compose -f docker-compose.dev.yml up --build -d
+# Показать справку по командам
+make help
+
+# Запустить все микросервисы
+make build && make start
+
+# Тестировать одну биржу
+make test-single EXCHANGE=KUCOIN
+
+# Просмотр логов
+make logs SERVICE=binance-service
+
+# Мониторинг Redis
+make redis-monitor
 ```
 
+## Запуск приложения
 
-4. Приложение будет доступно на [http://localhost:8080](http://localhost:8080)
+### Микросервисная архитектура (рекомендуется)
 
-## Исправления и улучшения
+#### Быстрый запуск всех бирж
+```bash
+# Сборка и запуск всех микросервисов
+docker-compose -f docker-compose.microservices.yml build
+docker-compose -f docker-compose.microservices.yml up -d
 
-### Решены проблемы с OutOfMemoryError:
-- **Ограничены пулы потоков**: Заменены неограниченные `newCachedThreadPool` на ограниченные `ThreadPoolExecutor`
-- **Ограничены HTTP соединения**: Уменьшены лимиты `maxRequests` и `maxRequestsPerHost` в OkHttp
-- **Добавлены настройки JVM**: Ограничение памяти, G1GC, heap dump при OOM
-- **Оптимизированы пулы соединений**: Уменьшено количество одновременных соединений
+# Проверка статуса
+docker-compose -f docker-compose.microservices.yml ps
 
-### Добавлен Ping-Pong для WebSocket соединений:
-- **Binance**: Ping каждые 30 секунд с JSON форматом `{"method":"ping"}`
-- **OKX**: Ping каждые 15 секунд с текстовым форматом `"ping"`
-- **Bybit**: Ping каждые 20 секунд с JSON форматом `{"op":"ping"}`
-- **Huobi**: Ping каждые 10 секунд с JSON форматом `{"ping":timestamp}`
-- **KuCoin**: Ping каждые 10 секунд с JSON форматом `{"id":timestamp,"type":"ping"}` (уже был)
-- **Gate.io**: Ping каждые 10 секунд с JSON форматом `{"time":timestamp,"channel":"spot.ping"}` (уже был)
-- **MEXC**: Ping каждые 15 секунд с JSON форматом `{"method":"ping","id":timestamp}`
-- **Bitget**: Ping каждые 20 секунд с JSON форматом `{"op":"ping","args":[timestamp]}`
-- **BingX**: Ping каждые 30 секунд с JSON форматом `{"id":"uuid","reqType":"ping"}`
-- **CoinEx**: Ping каждые 10 секунд с JSON форматом `{"method":"server.ping","params":{},"id":timestamp}`
-- **Bitrue**: Ping каждые 20 секунд с JSON форматом `{"action":"ping","ping":"uuid"}` (уже был)
-- **XT**: Ping каждые 30 секунд с текстовым форматом `"ping"`
-- **Poloniex**: Ping каждые 30 секунд с текстовым форматом `"ping"`
-- **LBank**: Ping каждые 20 секунд с JSON форматом `{"action":"ping","ping":"uuid"}`
-- **Backpack**: Ping каждые 30 секунд с JSON форматом `{"op":"ping"}`
-- **BitMart**: Ping каждые 20 секунд с JSON форматом `{"op":"ping"}`
+# Просмотр логов конкретной биржи
+docker-compose -f docker-compose.microservices.yml logs -f binance-service
 
-### Настройки JVM в Docker:
+# Остановка всех сервисов
+docker-compose -f docker-compose.microservices.yml down
+```
+
+#### Управление микросервисами
+```bash
+# Запуск только определенных бирж
+docker-compose -f docker-compose.microservices.yml up -d binance-service kucoin-service
+
+# Мониторинг Redis
+docker exec -it cex_arbi_redis redis-cli -a 582398e8811b1df32fd8d3b0c526539e monitor
+
+# Проверка здоровья сервисов
+docker-compose -f docker-compose.microservices.yml ps --format "table {{.Name}}\t{{.Status}}\t{{.Ports}}"
+
+# Просмотр использования ресурсов
+docker stats --no-stream --format "table {{.Container}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.NetIO}}"
+```
+
+### Монолитная архитектура (для тестирования)
+
+#### С Docker
+```bash
+# Запуск с одной биржей (по умолчанию Binance)
+docker-compose up -d
+
+# Запуск с конкретной биржей
+EXCHANGE=KUCOIN docker-compose -f docker-compose.single.yml up -d
+
+# Или через переменную окружения
+export EXCHANGE=KUCOIN
+docker-compose -f docker-compose.single.yml up -d
+```
+
+#### Без Docker
+```bash
+# Запуск с одной биржей (по умолчанию Binance)
+./mvnw spring-boot:run
+
+# Запуск с конкретной биржей
+java -jar target/cex_arbi_test_task-0.0.1-SNAPSHOT.jar KUCOIN
+```
+
+## Преимущества микросервисной архитектуры
+
+### Решение проблемы перегрузки
+- **Изоляция ресурсов**: Каждая биржа работает в отдельном контейнере
+- **Масштабируемость**: Можно запускать только нужные биржи
+- **Отказоустойчивость**: Падение одной биржи не влияет на другие
+- **Мониторинг**: Детальный контроль над каждым сервисом
+
+### Оптимизация ресурсов
+- **Память**: 2GB на сервис вместо 8GB+ для монолита
+- **CPU**: Распределение нагрузки между контейнерами
+- **Сеть**: Изолированные WebSocket-соединения
+
+## Важные настройки JVM для множественных WebSocket
+
+### Микросервисная архитектура (рекомендуется)
+Каждый контейнер использует оптимизированные настройки:
 ```yaml
-JAVA_OPTS: "-Xmx2g -Xms1g -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/tmp"
+JAVA_OPTS: -Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=4 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
 ```
 
-### Оптимизации WebSocket соединений:
-- **Правильное управление ресурсами**: Автоматическое закрытие ScheduledExecutorService при разрыве соединений
-- **Graceful shutdown**: Корректное завершение ping-потоков с таймаутом 5 секунд
-- **Логирование**: Добавлено debug-логирование для отслеживания ping/pong сообщений
-
-### Исправления Redis конфигурации:
-- **Убраны ClusterClientOptions**: Исправлена конфигурация для standalone Redis (не кластера)
-- **Оптимизирован пул соединений**: Уменьшено количество соединений (maxTotal: 50, maxIdle: 10, minIdle: 5)
-- **Добавлена валидация соединений**: Test on borrow/return/while idle для предотвращения использования неработающих соединений
-- **Улучшена обработка ошибок**: Reject commands при отключении, cancel commands при неудачном переподключении
-- **Отключено разделение соединений**: `shareNativeConnection=false` для предотвращения конфликтов
-- **Увеличены таймауты**: Shutdown timeout увеличен до 5 секунд для graceful shutdown
-
-## Переменные окружения
-
-- `REDIS_HOST` — адрес Redis (по умолчанию: `redis` в docker-compose)
-- `REDIS_PORT` — порт Redis (по умолчанию: `6379`)
-- `JAVA_OPTS` — настройки JVM для ограничения памяти
-
-## Структура docker-compose
-
-- `app` — Java Spring Boot сервис
-- `redis` — in-memory база данных для хранения ордербуков
-
-## Сборка и запуск вручную
+### Монолитная архитектура (для тестирования)
+Для предотвращения ошибки `OutOfMemoryError: unable to create native thread` при работе с множественными WebSocket-соединениями, используйте следующие параметры:
 
 ```bash
-mvn clean package
-java -jar target/cex_arbi_test_task-0.0.1-SNAPSHOT.jar
+java -Xmx4g -Xms2g \
+     -XX:MaxMetaspaceSize=1g \
+     -XX:+UseG1GC \
+     -XX:MaxGCPauseMillis=200 \
+     -XX:G1HeapRegionSize=16m \
+     -XX:+UseStringDeduplication \
+     -Djava.util.concurrent.ForkJoinPool.common.parallelism=8 \
+     -Djava.net.preferIPv4Stack=true \
+     -Dio.netty.leakDetection.level=disabled \
+     -jar target/cex_arbi_test_task-0.0.1-SNAPSHOT.jar
 ```
 
-## Поддерживаемые биржи и типы рынков
+### Параметры для Docker
+Добавьте в `docker-compose.yml`:
+```yaml
+environment:
+  - JAVA_OPTS=-Xmx4g -Xms2g -XX:MaxMetaspaceSize=1g -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=8 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
+```
 
-| Биржа      | SPOT | FUTURES |
-|------------|:----:|:-------:|
-| BINANCE    | 🟢   | 🟢      |
-| BACKPACK   | 🟢   | 🔴      |
-| BINGX      | 🟢   | 🟢      |
-| BITGET     | 🟢   | 🟢      |
-| BITRUE     | 🟢   | 🔴      |
-| BYBIT      | 🟢   | 🟢      |
-| COINEX     | 🟢   | 🟢      |
-| GATE.IO    | 🟢   | 🟢      |
-| HUOBI      | 🟢   | 🟢      |
-| KUCOIN     | 🟢   | 🟢      |
-| LBANK      | 🟢   | 🔴      |
-| MEXC       | 🟢   | 🟢      |
-| OKX        | 🟢   | 🟢      |
-| POLONIEX   | 🟢   | 🟢      |
-| XT         | 🟢   | 🟢      |
+## Конфигурация WebSocket
+
+### Микросервисная архитектура
+Каждый сервис имеет оптимизированные настройки для одной биржи:
+
+#### Лимиты соединений (на сервис)
+- **Максимум соединений на хост**: 200
+- **Общее количество соединений**: 1000
+- **Пул потоков для WebSocket**: 100 потоков
+- **Пул соединений**: 100 соединений
+
+#### Биржи и их настройки
+- **Binance**: 10 символов на поток
+- **KuCoin**: 100 символов на поток
+- **LBank**: 100 символов на поток
+- **Gate.io**: 1 символ на поток (много соединений)
+- **BingX**: 1 символ на поток
+- **Backpack**: 1 символ на поток
+- **MEXC Futures**: 1 символ на поток
+
+### Монолитная архитектура
+Приложение поддерживает множественные WebSocket-соединения к разным биржам:
+
+#### Лимиты соединений
+- **Максимум соединений на хост**: 1000
+- **Общее количество соединений**: 10000
+- **Пул потоков для WebSocket**: 500 потоков
+- **Пул соединений**: 500 соединений
+
+## Мониторинг
+
+### Микросервисная архитектура
+Каждый сервис включает мониторинг:
+- **ThreadMonitorService**: Мониторинг потоков каждые 30 секунд
+- **WebSocketMonitorService**: Детальный мониторинг WebSocket-соединений
+- **Docker мониторинг**: `docker-compose -f docker-compose.microservices.yml ps`
+- **Redis мониторинг**: `docker exec -it cex_arbi_redis redis-cli -a 582398e8811b1df32fd8d3b0c526539e monitor`
+- **Проверка здоровья**: `docker-compose -f docker-compose.microservices.yml ps --format "table {{.Name}}\t{{.Status}}"`
+
+#### Расширенный мониторинг с Prometheus и Grafana
+```bash
+# Запуск системы мониторинга
+docker-compose -f docker-compose.monitoring.yml up -d
+
+# Доступ к интерфейсам:
+# Prometheus: http://localhost:9090
+# Grafana: http://localhost:3000 (admin/admin)
+# Redis Exporter: http://localhost:9121/metrics
+```
+
+### Монолитная архитектура
+Приложение включает расширенный мониторинг:
+- **ThreadMonitorService**: Мониторинг потоков каждые 30 секунд
+- **WebSocketMonitorService**: Детальный мониторинг WebSocket-соединений
+- Автоматические предупреждения при превышении лимитов
+
+## Конфигурация
+
+Основные настройки находятся в `src/main/resources/application.properties`:
+- Настройки пулов потоков для WebSocket
+- Конфигурация Redis с увеличенными лимитами
+- Лимиты WebSocket-соединений
+- Логирование
+
+## Устранение проблем
+
+### Ошибка "unable to create native thread"
+1. Убедитесь, что используются правильные параметры JVM (см. выше)
+2. Проверьте лимиты системы: `ulimit -u` (рекомендуется > 10000)
+3. Мониторьте количество потоков в логах приложения
+4. При необходимости увеличьте лимиты системы
+
+### Проблемы с WebSocket-соединениями
+1. Проверьте мониторинг WebSocket в логах
+2. Убедитесь, что достаточно памяти для соединений
+3. Проверьте сетевые лимиты: `ulimit -n` (рекомендуется > 10000)
+
+### Примеры использования
+
+### Запуск всех бирж
+```bash
+# Сборка и запуск всех микросервисов
+make build
+make start
+
+# Проверка статуса
+make status
+
+# Или используйте исправленный файл напрямую
+docker-compose -f docker-compose.microservices-fixed.yml up -d
+
+# Тестирование исправления
+chmod +x test-simple.sh
+./test-simple.sh
+
+# Отладка проблем с Redis
+chmod +x debug-redis.sh
+./debug-redis.sh
+
+# Мониторинг Redis в реальном времени
+chmod +x monitor-redis.sh
+./monitor-redis.sh
+
+# Проверка данных в Redis
+chmod +x check-redis-data.sh
+./check-redis-data.sh
+```
+
+### Тестирование одной биржи
+```bash
+# Тестирование Binance
+make test-single EXCHANGE=BINANCE
+
+# Тестирование KuCoin
+make test-single EXCHANGE=KUCOIN
+
+# Просмотр логов
+make test-single-logs
+```
+
+### Мониторинг и отладка
+```bash
+# Просмотр логов конкретной биржи
+make logs SERVICE=binance-service
+
+# Мониторинг Redis
+make redis-monitor
+
+# Проверка данных в Redis
+make redis-keys
+
+# Остановка всех сервисов
+make stop
+```
+
+### Альтернативно (прямые Docker команды)
+```bash
+# Сборка и запуск всех микросервисов
+docker-compose -f docker-compose.microservices.yml build
+docker-compose -f docker-compose.microservices.yml up -d
+
+# Тестирование одной биржи
+EXCHANGE=KUCOIN docker-compose -f docker-compose.single.yml up -d
+
+# Просмотр логов
+docker-compose -f docker-compose.microservices.yml logs -f binance-service
+```
+
+## Системные требования
+
+### Микросервисная архитектура (рекомендуется)
+- **RAM**: Минимум 8GB (2GB на сервис × 4 сервиса), рекомендуется 16GB+
+- **CPU**: Многоядерный процессор для параллельной обработки
+- **Сеть**: Стабильное интернет-соединение для множественных WebSocket
+- **Docker**: Версия 20.10+
+- **Docker Compose**: Версия 2.0+
+- **Файловые дескрипторы**: `ulimit -n 10000`
+- **Процессы**: `ulimit -u 10000`
+
+### Монолитная архитектура (для тестирования)
+- **RAM**: Минимум 4GB, рекомендуется 8GB+
+- **CPU**: Многоядерный процессор для параллельной обработки
+- **Сеть**: Стабильное интернет-соединение для множественных WebSocket
+- **Файловые дескрипторы**: `ulimit -n 10000`
+- **Процессы**: `ulimit -u 10000`
 

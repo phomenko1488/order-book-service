@@ -1,0 +1,121 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  # - "first_rules.yml"
+  # - "second_rules.yml"
+
+scrape_configs:
+  # Prometheus сам себя
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # Redis Exporter
+  - job_name: 'redis'
+    static_configs:
+      - targets: ['redis-exporter:9121']
+
+  # Микросервисы бирж (если добавят метрики)
+  - job_name: 'binance-service'
+    static_configs:
+      - targets: ['binance-service:8080']
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 30s
+
+  - job_name: 'kucoin-service'
+    static_configs:
+      - targets: ['kucoin-service:8080']
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 30s
+
+  - job_name: 'lbank-service'
+    static_configs:
+      - targets: ['lbank-service:8080']
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 30s
+
+  - job_name: 'gateio-service'
+    static_configs:
+      - targets: ['gateio-service:8080']
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 30s
+
+  - job_name: 'bingx-service'
+    static_configs:
+      - targets: ['bingx-service:8080']
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 30s
+
+  - job_name: 'backpack-service'
+    static_configs:
+      - targets: ['backpack-service:8080']
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 30s
+
+  - job_name: 'mexc-service'
+    static_configs:
+      - targets: ['mexc-service:8080']
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 30s
+
+  - job_name: 'okx-service'
+    static_configs:
+      - targets: ['okx-service:8080']
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 30s
+
+  - job_name: 'poloniex-service'
+    static_configs:
+      - targets: ['poloniex-service:8080']
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 30s
+
+  - job_name: 'xt-service'
+    static_configs:
+      - targets: ['xt-service:8080']
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 30s
+
+  - job_name: 'huobi-service'
+    static_configs:
+      - targets: ['huobi-service:8080']
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 30s
+
+  - job_name: 'coinex-service'
+    static_configs:
+      - targets: ['coinex-service:8080']
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 30s
+
+  - job_name: 'bybit-service'
+    static_configs:
+      - targets: ['bybit-service:8080']
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 30s
+
+  - job_name: 'bitrue-service'
+    static_configs:
+      - targets: ['bitrue-service:8080']
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 30s
+
+  - job_name: 'bitget-service'
+    static_configs:
+      - targets: ['bitget-service:8080']
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 30s
+
+  - job_name: 'bitmart-service'
+    static_configs:
+      - targets: ['bitmart-service:8080']
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 30s
+
+  - job_name: 'bitmax-service'
+    static_configs:
+      - targets: ['bitmax-service:8080']
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 30s 
