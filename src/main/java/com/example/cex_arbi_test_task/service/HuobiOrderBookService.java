@@ -14,6 +14,7 @@ import org.springframework.stereotype.Service;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.stream.Collectors;
@@ -28,18 +29,15 @@ import java.util.zip.GZIPInputStream;
 public class HuobiOrderBookService implements ExchangeOrderBookService {
     private final RedisTemplate<String, Object> redisTemplate;
     private final ObjectMapper objectMapper = new ObjectMapper();
-    private final OkHttpClient okHttpClient;
+    private final OkHttpClient okHttpClient = getClient();
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
     private final Map<String, OrderBook> localOrderBooks = new ConcurrentHashMap<>();
-    private final Map<String, Map<Integer, ScheduledFuture>> pingSchedules = new ConcurrentHashMap<>();
     private static final int SYMBOLS_PER_STREAM = 10; // Huobi позволяет до 50, используем 10 для оптимизации
     private static final String EXCHANGE_NAME = "HTX";
     private static final String SPOT_TYPE = "SPOT";
     private static final String FUTURES_TYPE = "FUTURES";
     private static final int ORDERBOOK_DEPTH = 10;
-    private static final long PING_INTERVAL_SECONDS = 15; // Интервал отправки ping
-    private static final long PING_TIMEOUT_SECONDS = 30; // Таймаут ожидания server ping
 
     /**
      * Инициализирует сервис, загружая торговые пары и устанавливая WebSocket-соединения.
@@ -69,7 +67,30 @@ public class HuobiOrderBookService implements ExchangeOrderBookService {
             }
         });
     }
+    public OkHttpClient getClient() {
+        // Создаем Dispatcher с увеличенным пулом потоков для множественных WebSocket
+//        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+//                200, // core pool size - увеличено для WebSocket соединений
+//                200, // maximum pool size - увеличено для множественных бирж
+//                60L, // keep alive time
+//                TimeUnit.SECONDS,
+//                new LinkedBlockingQueue<>(5000), // увеличенная очередь для WebSocket
+//                new ThreadPoolExecutor.CallerRunsPolicy() // rejection policy
+//        );
 
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequests(5000); // Увеличено для множественных WebSocket
+        dispatcher.setMaxRequestsPerHost(5000); // Увеличено для бирж с множественными соединениями
+
+        return new OkHttpClient.Builder()
+                .connectionPool(new ConnectionPool(5000, 5, TimeUnit.MINUTES)) // Увеличено для WebSocket
+                .dispatcher(dispatcher)
+//                .pingInterval(Duration.ofSeconds(15)) // Пинг для поддержания веб-сокетов
+                .readTimeout(Duration.ofSeconds(0)) // Без таймаута чтения для веб-сокетов
+                .writeTimeout(Duration.ofSeconds(0))
+                .connectTimeout(Duration.ofSeconds(30)) // Таймаут подключения
+                .build();
+    }
     /**
      * Получает список активных торговых пар X/USDT для указанного типа (SPOT или FUTURES).
      *
@@ -123,10 +144,6 @@ public class HuobiOrderBookService implements ExchangeOrderBookService {
         try {
             Request request = new Request.Builder().url(wsUrl).build();
             WebSocket webSocket = okHttpClient.newWebSocket(request, new WebSocketListener() {
-                private final ScheduledExecutorService pingScheduler = Executors.newSingleThreadScheduledExecutor();
-                private long lastServerPingTime = System.currentTimeMillis();
-                private boolean serverPingReceived = true; // Флаг для отслеживания получения server ping
-
                 @Override
                 public void onOpen(WebSocket webSocket, Response response) {
                     log.info("Huobi WebSocket for group {} (type: {}, symbols: {}) connected", groupId, type, symbols);
@@ -146,29 +163,6 @@ public class HuobiOrderBookService implements ExchangeOrderBookService {
                         log.info("Huobi subscribe message for {} sent: {}", symbol, sent);
                     }
                     webSockets.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, webSocket);
-
-                    // Запускаем периодическую отправку ping и проверку server ping
-                    ScheduledFuture<?> pingFuture = pingScheduler.scheduleAtFixedRate(() -> {
-                        try {
-                            long currentTime = System.currentTimeMillis();
-                            // Проверяем, получен ли server ping в течение таймаута
-                            if (currentTime - lastServerPingTime >= PING_TIMEOUT_SECONDS * 1000 && !serverPingReceived) {
-                                log.warn("Huobi WS group {} (type: {}) did not receive server ping, initiating reconnect", groupId, type);
-                                webSocket.close(1000, "No server ping received");
-                                return;
-                            }
-                            // Отправляем ping
-                            Map<String, Object> pingMessage = new HashMap<>();
-                            pingMessage.put("ping", currentTime);
-                            String pingJson = objectMapper.writeValueAsString(pingMessage);
-                            webSocket.send(pingJson);
-                            serverPingReceived = false; // Ожидаем новый server ping
-                            log.debug("Huobi sent client ping for group {} (type: {}): {}", groupId, type, pingJson);
-                        } catch (Exception e) {
-                            log.error("Huobi failed to send client ping for group {} (type: {}): {}", groupId, type, e.getMessage());
-                        }
-                    }, PING_INTERVAL_SECONDS, PING_INTERVAL_SECONDS, TimeUnit.SECONDS);
-                    pingSchedules.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, pingFuture);
                 }
 
                 @Override
@@ -176,9 +170,7 @@ public class HuobiOrderBookService implements ExchangeOrderBookService {
                     try {
 //                        log.debug("Huobi received WebSocket text message for group {} (type: {}): {}", groupId, type, text);
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
-                        if (message.containsKey("ping")) {
-                            lastServerPingTime = System.currentTimeMillis();
-                            serverPingReceived = true;
+                        if (text.contains("ping")) {
                             String pong = objectMapper.writeValueAsString(Map.of("pong", message.get("ping")));
                             webSocket.send(pong);
                             log.debug("Huobi received server ping and sent pong for group {} (type: {}): {}", groupId, type, text);
@@ -215,9 +207,7 @@ public class HuobiOrderBookService implements ExchangeOrderBookService {
                         String text = decompressGzip(bytes);
 //                        log.debug("Huobi received WebSocket byte message for group {} (type: {}): {}", groupId, type, text);
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
-                        if (message.containsKey("ping")) {
-                            lastServerPingTime = System.currentTimeMillis();
-                            serverPingReceived = true;
+                        if (text.contains("ping")) {
                             String pong = objectMapper.writeValueAsString(Map.of("pong", message.get("ping")));
                             webSocket.send(pong);
                             log.debug("Huobi received server ping and sent pong for group {} (type: {}): {}", groupId, type, text);
@@ -252,7 +242,6 @@ public class HuobiOrderBookService implements ExchangeOrderBookService {
                 public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                     log.error("Huobi WebSocket error for group {} (type: {}): {}", groupId, type, t.getMessage(), t);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
-                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
@@ -260,24 +249,12 @@ public class HuobiOrderBookService implements ExchangeOrderBookService {
                 public void onClosing(WebSocket webSocket, int code, String reason) {
                     log.warn("Huobi WebSocket for group {} (type: {}) closing, code: {}, reason: {}", groupId, type, code, reason);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
-                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
                 @Override
                 public void onClosed(WebSocket webSocket, int code, String reason) {
                     log.warn("Huobi WebSocket for group {} (type: {}) closed, code: {}, reason: {}", groupId, type, code, reason);
-                    stopPingScheduler(type, groupId);
-                }
-
-                private void stopPingScheduler(String type, int groupId) {
-                    Map<Integer, ScheduledFuture> schedules = pingSchedules.getOrDefault(type, new ConcurrentHashMap<>());
-                    ScheduledFuture<?> future = schedules.remove(groupId);
-                    if (future != null) {
-                        future.cancel(false);
-                        pingScheduler.shutdown();
-                        log.debug("Huobi WS group {} (type: {}) ping scheduler stopped", groupId, type);
-                    }
                 }
             });
         } catch (Exception e) {

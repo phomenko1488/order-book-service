@@ -6,16 +6,14 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import okhttp3.*;
+import org.springframework.context.annotation.Bean;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.*;
 import java.util.stream.Collectors;
 
 @Service
@@ -24,14 +22,41 @@ import java.util.stream.Collectors;
 public class BitgetOrderBookService implements ExchangeOrderBookService {
     private final RedisTemplate<String, Object> redisTemplate;
     private final ObjectMapper objectMapper = new ObjectMapper();
-    private final OkHttpClient okHttpClient;
+    private final OkHttpClient okHttpClient = getClient();
+
+    public OkHttpClient getClient() {
+        // Создаем Dispatcher с увеличенным пулом потоков для множественных WebSocket
+//        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+//                200, // core pool size - увеличено для WebSocket соединений
+//                200, // maximum pool size - увеличено для множественных бирж
+//                60L, // keep alive time
+//                TimeUnit.SECONDS,
+//                new LinkedBlockingQueue<>(5000), // увеличенная очередь для WebSocket
+//                new ThreadPoolExecutor.CallerRunsPolicy() // rejection policy
+//        );
+
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequests(5000); // Увеличено для множественных WebSocket
+        dispatcher.setMaxRequestsPerHost(5000); // Увеличено для бирж с множественными соединениями
+
+        return new OkHttpClient.Builder()
+                .connectionPool(new ConnectionPool(5000, 5, TimeUnit.MINUTES)) // Увеличено для WebSocket
+                .dispatcher(dispatcher)
+//                .pingInterval(Duration.ofSeconds(15)) // Пинг для поддержания веб-сокетов
+                .readTimeout(Duration.ofSeconds(0)) // Без таймаута чтения для веб-сокетов
+                .writeTimeout(Duration.ofSeconds(0))
+                .connectTimeout(Duration.ofSeconds(30)) // Таймаут подключения
+                .build();
+    }
+
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
     private final Map<String, Map<Integer, ScheduledFuture>> pingSchedules = new ConcurrentHashMap<>();
     private static final String EXCHANGE_NAME = "BITGET";
     private static final String SPOT_TYPE = "SPOT";
     private static final String FUTURES_TYPE = "FUTURES";
-    private static final int SYMBOLS_PER_STREAM = 10;
+    private static final int SYMBOLS_PER_STREAM = 25;
+    private static final int FUTURES_SYMBOLS_PER_STREAM = 1;
     private static final long PING_INTERVAL_SECONDS = 30;
 
     @Override
@@ -47,8 +72,9 @@ public class BitgetOrderBookService implements ExchangeOrderBookService {
                 return;
             }
             List<List<String>> symbolGroups = new ArrayList<>();
-            for (int i = 0; i < symbols.size(); i += SYMBOLS_PER_STREAM) {
-                symbolGroups.add(symbols.subList(i, Math.min(i + SYMBOLS_PER_STREAM, symbols.size())));
+            Integer symbolsPerStream = type.equals(SPOT_TYPE) ? SYMBOLS_PER_STREAM : FUTURES_SYMBOLS_PER_STREAM;
+            for (int i = 0; i < symbols.size(); i += symbolsPerStream) {
+                symbolGroups.add(symbols.subList(i, Math.min(i + symbolsPerStream, symbols.size())));
             }
             log.info("Bitget {}: Created {} symbol groups, first symbol: {}", type, symbolGroups.size(),
                     symbolGroups.isEmpty() ? "none" : symbolGroups.get(0).get(0));
@@ -118,7 +144,7 @@ public class BitgetOrderBookService implements ExchangeOrderBookService {
                     // Запуск периодической отправки пинг-сообщений
                     ScheduledFuture<?> pingFuture = pingScheduler.scheduleAtFixedRate(() -> {
                         try {
-                            webSocket.send("{\"ping\":\"ping\"}");
+                            webSocket.send("ping");
                             log.debug("Bitget WS group {} (type: {}) sent ping", groupId, type);
                         } catch (Exception e) {
                             log.error("Bitget WS group {} (type: {}) failed to send ping: {}", groupId, type, e.getMessage());
@@ -131,12 +157,16 @@ public class BitgetOrderBookService implements ExchangeOrderBookService {
                 public void onMessage(WebSocket webSocket, String text) {
                     try {
 //                        log.debug("Bitget received WebSocket message for group {} (type: {}): {}", groupId, type, text);
-                        Map<String, Object> message = objectMapper.readValue(text, Map.class);
+                        if (text.contains("pong")) {
+                            log.debug("Bitget WS group {} (type: {}) received JSON pong: {}", groupId, type, text);
+                            return;
+                        }
 
+                        Map<String, Object> message = objectMapper.readValue(text, Map.class);
                         // Обработка пинг-сообщения от сервера
-                        if (message.containsKey("ping") && "ping".equals(message.get("ping"))) {
+                        if (text.contains("ping")) {
                             try {
-                                webSocket.send("{\"pong\":\"pong\"}");
+                                webSocket.send("pong");
                                 log.debug("Bitget WS group {} (type: {}) received ping, sent pong", groupId, type);
                             } catch (Exception e) {
                                 log.error("Bitget WS group {} (type: {}) failed to send pong: {}", groupId, type, e.getMessage());

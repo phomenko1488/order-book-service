@@ -26,7 +26,7 @@ public class BinanceOrderBookService implements ExchangeOrderBookService {
     private final OkHttpClient okHttpClient;
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
-    private static final int SYMBOLS_PER_STREAM = 10;
+    private static final int SYMBOLS_PER_STREAM = 20;
     private static final String EXCHANGE_NAME = "BINANCE";
 
     @Override
@@ -110,7 +110,7 @@ public class BinanceOrderBookService implements ExchangeOrderBookService {
                 @Override
                 public void onMessage(WebSocket webSocket, String text) {
                     try {
-//        log.debug("Binance received WebSocket message for {} group {}: {}", type, groupId, text);
+                        log.debug("Binance received WebSocket message for {} group {}: {}", type, groupId, text);
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
 
                         // Обработка пинг-фрейма от Binance
@@ -140,8 +140,8 @@ public class BinanceOrderBookService implements ExchangeOrderBookService {
 
                         String symbol = stream.split("@")[0].toUpperCase();
                         OrderBook orderBook = parseOrderBook(dataMap, symbol, type);
-                        log.info("Binance received order book for {} (type: {}, group {}): {} bids, {} asks",
-                                symbol, type, groupId, orderBook.getBids().size(), orderBook.getAsks().size());
+//                        log.info("Binance received order book for {} (type: {}, group {}): {} bids, {} asks",
+//                                symbol, type, groupId, orderBook.getBids().size(), orderBook.getAsks().size());
                         saveToRedis(orderBook);
                     } catch (Exception e) {
                         log.error("Binance error processing WebSocket message for {} group {}: {}", type, groupId, e.getMessage(), e);
@@ -234,7 +234,7 @@ public class BinanceOrderBookService implements ExchangeOrderBookService {
                 .collect(Collectors.toList());
         orderBook.setBids(bids);
 
-        String asksKey = type.equals("FUTURES")?"a":"asks";
+        String asksKey = type.equals("FUTURES") ? "a" : "asks";
         List<List<String>> asksData = (List<List<String>>) data.get(asksKey);
         List<OrderBook.OrderBookEntry> asks = asksData.stream()
                 .map(entry -> new OrderBook.OrderBookEntry(entry.get(0), entry.get(1)))

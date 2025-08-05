@@ -13,6 +13,7 @@ import org.springframework.stereotype.Service;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
@@ -30,7 +31,7 @@ import java.util.zip.GZIPInputStream;
 public class GateIOOrderBookService implements ExchangeOrderBookService {
     private final RedisTemplate<String, Object> redisTemplate;
     private final ObjectMapper objectMapper = new ObjectMapper();
-    private final OkHttpClient okHttpClient;
+    private final OkHttpClient okHttpClient = getClient();
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
     private final Map<String, OrderBook> localOrderBooks = new ConcurrentHashMap<>();
@@ -40,6 +41,30 @@ public class GateIOOrderBookService implements ExchangeOrderBookService {
     private static final String FUTURES_TYPE = "FUTURES";
     private static final int ORDERBOOK_DEPTH = 10;
 
+    public OkHttpClient getClient() {
+        // Создаем Dispatcher с увеличенным пулом потоков для множественных WebSocket
+//        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+//                200, // core pool size - увеличено для WebSocket соединений
+//                200, // maximum pool size - увеличено для множественных бирж
+//                60L, // keep alive time
+//                TimeUnit.SECONDS,
+//                new LinkedBlockingQueue<>(5000), // увеличенная очередь для WebSocket
+//                new ThreadPoolExecutor.CallerRunsPolicy() // rejection policy
+//        );
+
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequests(5000); // Увеличено для множественных WebSocket
+        dispatcher.setMaxRequestsPerHost(5000); // Увеличено для бирж с множественными соединениями
+
+        return new OkHttpClient.Builder()
+                .connectionPool(new ConnectionPool(5000, 5, TimeUnit.MINUTES)) // Увеличено для WebSocket
+                .dispatcher(dispatcher)
+//                .pingInterval(Duration.ofSeconds(15)) // Пинг для поддержания веб-сокетов
+                .readTimeout(Duration.ofSeconds(0)) // Без таймаута чтения для веб-сокетов
+                .writeTimeout(Duration.ofSeconds(0))
+                .connectTimeout(Duration.ofSeconds(30)) // Таймаут подключения
+                .build();
+    }
     /**
      * Инициализирует сервис, загружая торговые пары и устанавливая WebSocket-соединения.
      */
@@ -123,7 +148,7 @@ public class GateIOOrderBookService implements ExchangeOrderBookService {
                             channel,
                             symbols.stream().map(symbol -> "\"" + symbol.replace("USDT", "_USDT") + "\"").collect(Collectors.joining(",")));
 //                    log.info("GateIO sending subscribe message: {}", subscribeMessage);
-                    boolean sent = webSocket.send(subscribeMessage);
+                    webSocket.send(subscribeMessage);
 //                    log.info("GateIO subscribe message sent: {}", sent);
                     webSockets.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, webSocket);
 

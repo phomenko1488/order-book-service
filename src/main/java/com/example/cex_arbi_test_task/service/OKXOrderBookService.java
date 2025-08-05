@@ -11,6 +11,7 @@ import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.stream.Collectors;
@@ -24,7 +25,7 @@ import java.util.stream.Collectors;
 public class OKXOrderBookService implements ExchangeOrderBookService {
     private final RedisTemplate<String, Object> redisTemplate;
     private final ObjectMapper objectMapper = new ObjectMapper();
-    private final OkHttpClient okHttpClient;
+    private final OkHttpClient okHttpClient = getClient();
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
     private final Map<String, OrderBook> localOrderBooks = new ConcurrentHashMap<>();
@@ -36,7 +37,21 @@ public class OKXOrderBookService implements ExchangeOrderBookService {
     private static final int ORDERBOOK_DEPTH = 10;
     private static final long PING_INTERVAL_SECONDS = 20; // OKX recommends <30 seconds
     private static final long PONG_TIMEOUT_SECONDS = 30; // Timeout for receiving pong
+    public OkHttpClient getClient() {
 
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequests(5000); // Увеличено для множественных WebSocket
+        dispatcher.setMaxRequestsPerHost(5000); // Увеличено для бирж с множественными соединениями
+
+        return new OkHttpClient.Builder()
+                .connectionPool(new ConnectionPool(5000, 5, TimeUnit.MINUTES)) // Увеличено для WebSocket
+                .dispatcher(dispatcher)
+//                .pingInterval(Duration.ofSeconds(15)) // Пинг для поддержания веб-сокетов
+                .readTimeout(Duration.ofSeconds(0)) // Без таймаута чтения для веб-сокетов
+                .writeTimeout(Duration.ofSeconds(0))
+                .connectTimeout(Duration.ofSeconds(30)) // Таймаут подключения
+                .build();
+    }
     /**
      * Инициализирует сервис, загружая торговые пары и устанавливая WebSocket-соединения.
      */
@@ -178,7 +193,7 @@ public class OKXOrderBookService implements ExchangeOrderBookService {
                 @Override
                 public void onMessage(WebSocket webSocket, String text) {
                     try {
-//                        log.debug("OKX received WebSocket message for group {} (type: {}): {}", groupId, type, text);
+                        log.debug("OKX received WebSocket message for group {} (type: {}): {}", groupId, type, text);
                         if (text.contains("pong")) {
                             lastPongTime = System.currentTimeMillis();
                             pongReceived = true;

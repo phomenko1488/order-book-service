@@ -13,6 +13,7 @@ import org.springframework.stereotype.Service;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.stream.Collectors;
@@ -27,7 +28,7 @@ import java.util.zip.GZIPInputStream;
 public class MEXCOrderBookService implements ExchangeOrderBookService {
     private final RedisTemplate<String, Object> redisTemplate;
     private final ObjectMapper objectMapper = new ObjectMapper();
-    private final OkHttpClient okHttpClient;
+    private final OkHttpClient okHttpClient = getClient();
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
     private final Map<String, OrderBook> localOrderBooks = new ConcurrentHashMap<>();
@@ -40,7 +41,21 @@ public class MEXCOrderBookService implements ExchangeOrderBookService {
     private static final int ORDERBOOK_DEPTH = 10;
     private static final long PING_INTERVAL_SECONDS = 5; // MEXC recommends 5 seconds
     private static final long PONG_TIMEOUT_SECONDS = 10; // Timeout for receiving pong
+    public OkHttpClient getClient() {
 
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequests(5000); // Увеличено для множественных WebSocket
+        dispatcher.setMaxRequestsPerHost(5000); // Увеличено для бирж с множественными соединениями
+
+        return new OkHttpClient.Builder()
+                .connectionPool(new ConnectionPool(5000, 24, TimeUnit.HOURS)) // Увеличено для WebSocket
+                .dispatcher(dispatcher)
+//                .pingInterval(Duration.ofSeconds(15)) // Пинг для поддержания веб-сокетов
+                .readTimeout(Duration.ofSeconds(0)) // Без таймаута чтения для веб-сокетов
+                .writeTimeout(Duration.ofSeconds(0))
+                .connectTimeout(Duration.ofSeconds(30)) // Таймаут подключения
+                .build();
+    }
     /**
      * Инициализирует сервис, загружая торговые пары и устанавливая WebSocket-соединения.
      */
@@ -193,7 +208,7 @@ public class MEXCOrderBookService implements ExchangeOrderBookService {
                     try {
 //                        log.debug("MEXC received WebSocket text message for group {} (type: {}): {}", groupId, type, text);
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
-                        if (text.contains("pong")) {
+                        if (text.contains("PONG")) {
                             lastPongTime = System.currentTimeMillis();
                             pongReceived = true;
                             log.debug("MEXC received pong for group {} (type: {})", groupId, type);

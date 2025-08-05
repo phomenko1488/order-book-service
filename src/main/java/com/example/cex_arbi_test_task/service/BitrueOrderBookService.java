@@ -13,6 +13,7 @@ import org.springframework.stereotype.Service;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.stream.Collectors;
@@ -27,19 +28,42 @@ import java.util.zip.GZIPInputStream;
 public class BitrueOrderBookService implements ExchangeOrderBookService {
     private final RedisTemplate<String, Object> redisTemplate;
     private final ObjectMapper objectMapper = new ObjectMapper();
-    private final OkHttpClient okHttpClient;
+    private final OkHttpClient okHttpClient = getClient();
+
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
     private final Map<String, OrderBook> localOrderBooks = new ConcurrentHashMap<>();
     private final Map<String, BigDecimal> futuresMultipliers = new ConcurrentHashMap<>();
-    private final Map<String, Map<Integer, ScheduledFuture>> pingSchedules = new ConcurrentHashMap<>();
     private static final int SYMBOLS_PER_STREAM = 25;
     private static final String EXCHANGE_NAME = "BITRUE";
     private static final String SPOT_TYPE = "SPOT";
     private static final String FUTURES_TYPE = "FUTURES";
     private static final int ORDERBOOK_DEPTH = 10;
-    private static final long PING_INTERVAL_SECONDS = 15; // N < 20 секунд
-    private static final long PONG_TIMEOUT_SECONDS = 15; // Таймаут ожидания "pong"
+
+    private OkHttpClient getClient() {
+        // Создаем Dispatcher с увеличенным пулом потоков для множественных WebSocket
+//        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+//                200, // core pool size - увеличено для WebSocket соединений
+//                200, // maximum pool size - увеличено для множественных бирж
+//                60L, // keep alive time
+//                TimeUnit.SECONDS,
+//                new LinkedBlockingQueue<>(5000), // увеличенная очередь для WebSocket
+//                new ThreadPoolExecutor.CallerRunsPolicy() // rejection policy
+//        );
+
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequests(5000); // Увеличено для множественных WebSocket
+        dispatcher.setMaxRequestsPerHost(5000); // Увеличено для бирж с множественными соединениями
+
+        return new OkHttpClient.Builder()
+                .connectionPool(new ConnectionPool(5000, 5, TimeUnit.MINUTES)) // Увеличено для WebSocket
+                .dispatcher(dispatcher)
+//                .pingInterval(Duration.ofSeconds(15)) // Пинг для поддержания веб-сокетов
+                .readTimeout(Duration.ofSeconds(0)) // Без таймаута чтения для веб-сокетов
+                .writeTimeout(Duration.ofSeconds(0))
+                .connectTimeout(Duration.ofSeconds(30)) // Таймаут подключения
+                .build();
+    }
 
     /**
      * Initializes the service by fetching spot and futures trading pairs and starting WebSocket connections.
@@ -127,9 +151,9 @@ public class BitrueOrderBookService implements ExchangeOrderBookService {
     /**
      * Sets up a WebSocket connection for the given symbols and market type.
      *
-     * @param symbols   List of trading pair symbols
-     * @param type      Market type (SPOT or FUTURES)
-     * @param groupId   Group identifier
+     * @param symbols List of trading pair symbols
+     * @param type    Market type (SPOT or FUTURES)
+     * @param groupId Group identifier
      */
     private void setupWebSocket(List<String> symbols, String type, int groupId) {
         if (!SPOT_TYPE.equals(type) && !FUTURES_TYPE.equals(type)) {
@@ -143,9 +167,6 @@ public class BitrueOrderBookService implements ExchangeOrderBookService {
         try {
             Request request = new Request.Builder().url(wsUrl).build();
             WebSocketListener listener = new WebSocketListener() {
-                private final ScheduledExecutorService pingScheduler = new ScheduledThreadPoolExecutor(1);
-                private long lastMessageTime = System.currentTimeMillis();
-                private boolean pongReceived = true; // Флаг для отслеживания получения pong
 
                 @Override
                 public void onOpen(WebSocket webSocket, Response response) {
@@ -162,45 +183,15 @@ public class BitrueOrderBookService implements ExchangeOrderBookService {
                     }
                     webSockets.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, webSocket);
 
-                    // Запуск периодической отправки пинг-сообщений
-                    ScheduledFuture<?> pingFuture = pingScheduler.scheduleAtFixedRate(() -> {
-                        long currentTime = System.currentTimeMillis();
-                        if (currentTime - lastMessageTime >= PING_INTERVAL_SECONDS * 1000) {
-                            try {
-                                if (!pongReceived) {
-                                    log.warn("Bitrue WS group {} (type: {}) did not receive pong, initiating reconnect", groupId, type);
-                                    webSocket.close(1000, "No pong received");
-                                    return;
-                                }
-                                webSocket.send("ping");
-                                pongReceived = false;
-                                log.debug("Bitrue WS group {} (type: {}) sent text ping", groupId, type);
-                            } catch (Exception e) {
-                                log.error("Bitrue WS group {} (type: {}) failed to send text ping: {}", groupId, type, e.getMessage());
-                            }
-                        }
-                    }, PING_INTERVAL_SECONDS, PING_INTERVAL_SECONDS, TimeUnit.SECONDS);
-                    pingSchedules.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, pingFuture);
                 }
 
                 @Override
                 public void onMessage(WebSocket webSocket, String text) {
                     try {
-                        lastMessageTime = System.currentTimeMillis();
-                        // Обработка текстового pong
-                        if ("pong".equals(text)) {
-                            pongReceived = true;
-                            log.debug("Bitrue WS group {} (type: {}) received text pong", groupId, type);
-                            return;
-                        }
+                        log.debug("Bitrue received WebSocket message for group {} (type: {}): {}", groupId, type, text);
                         // Обработка JSON-сообщений
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
                         String event = (String) message.get("event");
-                        if ("ping".equals(event)) {
-                            webSocket.send("{\"event\":\"pong\"}");
-                            log.debug("Bitrue WS group {} (type: {}) received JSON ping, sent JSON pong", groupId, type);
-                            return;
-                        }
                         if ("sub".equals(event)) {
                             Map<String, Object> params = (Map<String, Object>) message.get("params");
                             String cbId = (String) params.get("cb_id");
@@ -217,10 +208,15 @@ public class BitrueOrderBookService implements ExchangeOrderBookService {
                 @Override
                 public void onMessage(WebSocket webSocket, ByteString bytes) {
                     try {
-                        lastMessageTime = System.currentTimeMillis();
                         String decompressed = decompressGzip(bytes.toByteArray());
 //                        log.debug("Bitrue received WebSocket decompressed message for group {} (type: {}): {}", groupId, type, decompressed);
                         Map<String, Object> message = objectMapper.readValue(decompressed, Map.class);
+                        if (decompressed.contains("ping")) {
+                            String pong = "{\"pong\":\"" + message.get("ping") + "\"}";
+                            log.debug("Bitrue WS group {} (type: {}) received JSON ping, sent JSON pong {}", groupId, type, pong);
+                            webSocket.send(pong);
+                            return;
+                        }
                         String channel = (String) message.get("channel");
                         if (channel == null || !channel.startsWith("market_") ||
                                 !(channel.endsWith("_simple_depth_step0") || channel.endsWith("_depth_step0"))) {
@@ -257,7 +253,6 @@ public class BitrueOrderBookService implements ExchangeOrderBookService {
                 public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                     log.error("Bitrue WebSocket error for group {} (type: {}, symbols: {}): {}", groupId, type, symbols, t.getMessage(), t);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
-                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
@@ -265,23 +260,12 @@ public class BitrueOrderBookService implements ExchangeOrderBookService {
                 public void onClosing(WebSocket webSocket, int code, String reason) {
                     log.warn("Bitrue WebSocket for group {} (type: {}, symbols: {}) closing, code: {}, reason: {}", groupId, type, symbols, code, reason);
                     webSockets.getOrDefault(type, new ConcurrentHashMap<>()).remove(groupId);
-                    stopPingScheduler(type, groupId);
                     reconnect(symbols, type, groupId);
                 }
 
                 @Override
                 public void onClosed(WebSocket webSocket, int code, String reason) {
                     log.warn("Bitrue WebSocket for group {} (type: {}, symbols: {}) closed, code: {}, reason: {}", groupId, type, symbols, code, reason);
-                    stopPingScheduler(type, groupId);
-                }
-
-                private void stopPingScheduler(String type, int groupId) {
-                    Map<Integer, ScheduledFuture> schedules = pingSchedules.getOrDefault(type, new ConcurrentHashMap<>());
-                    ScheduledFuture<?> future = schedules.remove(groupId);
-                    if (future != null) {
-                        future.cancel(false);
-                        log.debug("Bitrue WS group {} (type: {}) ping scheduler stopped", groupId, type);
-                    }
                 }
             };
             okHttpClient.newWebSocket(request, listener);
@@ -346,10 +330,10 @@ public class BitrueOrderBookService implements ExchangeOrderBookService {
     /**
      * Parses order book from WebSocket message.
      *
-     * @param tick      Tick data
-     * @param symbol    Trading pair symbol
-     * @param timestamp Message timestamp
-     * @param type      Market type (SPOT or FUTURES)
+     * @param tick       Tick data
+     * @param symbol     Trading pair symbol
+     * @param timestamp  Message timestamp
+     * @param type       Market type (SPOT or FUTURES)
      * @param isSnapshot True for snapshot, false for delta
      * @return OrderBook object
      */

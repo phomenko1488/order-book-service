@@ -13,6 +13,7 @@ import org.springframework.stereotype.Service;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.stream.Collectors;
@@ -27,7 +28,7 @@ import java.util.zip.GZIPInputStream;
 public class PoloniexOrderBookService implements ExchangeOrderBookService {
     private final RedisTemplate<String, Object> redisTemplate;
     private final ObjectMapper objectMapper = new ObjectMapper();
-    private final OkHttpClient okHttpClient;
+    private final OkHttpClient okHttpClient=getClient();
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
     private final Map<String, OrderBook> localOrderBooks = new ConcurrentHashMap<>();
@@ -39,7 +40,21 @@ public class PoloniexOrderBookService implements ExchangeOrderBookService {
     private static final int ORDERBOOK_DEPTH = 10;
     private static final long PING_INTERVAL_SECONDS = 20; // Poloniex recommends <30 seconds
     private static final long MESSAGE_TIMEOUT_SECONDS = 30; // Timeout for receiving any message
+    public OkHttpClient getClient() {
 
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequests(5000); // Увеличено для множественных WebSocket
+        dispatcher.setMaxRequestsPerHost(5000); // Увеличено для бирж с множественными соединениями
+
+        return new OkHttpClient.Builder()
+                .connectionPool(new ConnectionPool(5000, 5, TimeUnit.MINUTES)) // Увеличено для WebSocket
+                .dispatcher(dispatcher)
+//                .pingInterval(Duration.ofSeconds(15)) // Пинг для поддержания веб-сокетов
+                .readTimeout(Duration.ofSeconds(0)) // Без таймаута чтения для веб-сокетов
+                .writeTimeout(Duration.ofSeconds(0))
+                .connectTimeout(Duration.ofSeconds(30)) // Таймаут подключения
+                .build();
+    }
     /**
      * Инициализирует сервис, загружая торговые пары и устанавливая WebSocket-соединения.
      */
@@ -172,7 +187,7 @@ public class PoloniexOrderBookService implements ExchangeOrderBookService {
                                 return;
                             }
                             // Send ping
-                            webSocket.send("ping");
+                            webSocket.send("{\"event\": \"ping\"}");
                             messageReceived = false; // Expect a server ping or data message
                             log.debug("Poloniex sent ping for group {} (type: {})", groupId, type);
                         } catch (Exception e) {
@@ -198,9 +213,9 @@ public class PoloniexOrderBookService implements ExchangeOrderBookService {
                             log.error("Poloniex WebSocket error for group {} (type: {}): {}", groupId, type, message.get("msg"));
                             return;
                         }
-                        if (text.contains("ping")) {
-                            webSocket.send("pong");
-                            log.debug("Poloniex received server ping, sent pong for group {} (type: {})", groupId, type);
+                        if (text.contains("pong")) {
+//                            webSocket.send("pong");
+                            log.debug("Poloniex received server pong for group {} (type: {})", groupId, type);
                             return;
                         }
                         if (!message.containsKey("channel") || !message.containsKey("data") || !"book".equals(message.get("channel"))) {
