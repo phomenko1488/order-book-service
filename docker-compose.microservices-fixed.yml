@@ -257,6 +257,22 @@ services:
     networks:
       - cex_arbi_network
 
+    # Bitmart сервис
+  bitmart-service:
+    build: .
+    container_name: cex_arbi_bitmart
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JAVA_OPTS=-Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:G1HeapRegionSize=16m -XX:+UseStringDeduplication -Djava.util.concurrent.ForkJoinPool.common.parallelism=4 -Djava.net.preferIPv4Stack=true -Dio.netty.leakDetection.level=disabled
+    command: [ "BITMART" ]
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - cex_arbi_network
+
 volumes:
   redis_data:
 

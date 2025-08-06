@@ -13,8 +13,10 @@ import org.springframework.stereotype.Service;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPInputStream;
 
@@ -24,14 +26,37 @@ import java.util.zip.GZIPInputStream;
 public class BingXOrderBookService implements ExchangeOrderBookService {
     private final RedisTemplate<String, Object> redisTemplate;
     private final ObjectMapper objectMapper = new ObjectMapper();
-    private final OkHttpClient okHttpClient;
+    private final OkHttpClient okHttpClient = getClient();
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
     private static final String EXCHANGE_NAME = "BINGX";
     private static final String SPOT_TYPE = "SPOT";
     private static final String FUTURES_TYPE = "FUTURES";
     private static final int SYMBOLS_PER_STREAM = 35;
+    public OkHttpClient getClient() {
+        // Создаем Dispatcher с увеличенным пулом потоков для множественных WebSocket
+//        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+//                200, // core pool size - увеличено для WebSocket соединений
+//                200, // maximum pool size - увеличено для множественных бирж
+//                60L, // keep alive time
+//                TimeUnit.SECONDS,
+//                new LinkedBlockingQueue<>(5000), // увеличенная очередь для WebSocket
+//                new ThreadPoolExecutor.CallerRunsPolicy() // rejection policy
+//        );
 
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequests(5000); // Увеличено для множественных WebSocket
+        dispatcher.setMaxRequestsPerHost(5000); // Увеличено для бирж с множественными соединениями
+
+        return new OkHttpClient.Builder()
+                .connectionPool(new ConnectionPool(5000, 5, TimeUnit.MINUTES)) // Увеличено для WebSocket
+                .dispatcher(dispatcher)
+//                .pingInterval(Duration.ofSeconds(15)) // Пинг для поддержания веб-сокетов
+                .readTimeout(Duration.ofSeconds(0)) // Без таймаута чтения для веб-сокетов
+                .writeTimeout(Duration.ofSeconds(0))
+                .connectTimeout(Duration.ofSeconds(30)) // Таймаут подключения
+                .build();
+    }
     @Override
     public void init() {
         log.info("Initializing BingXOrderBookService");
@@ -130,16 +155,16 @@ public class BingXOrderBookService implements ExchangeOrderBookService {
                 public void onMessage(WebSocket webSocket, String text) {
                     try {
                         log.debug("BingX received string WebSocket message for group {} (type: {}): {}", groupId, type, text);
-                        Map<String, Object> message = objectMapper.readValue(text, Map.class);
-                        if (message.containsKey("ping") && "ping".equals(message.get("ping"))) {
+                        if (text.contains("ping")) {
                             try {
-                                webSocket.send("{\"pong\":\"pong\"}");
+                                webSocket.send("Pong");
                                 log.debug("BingX WS group {} (type: {}) received ping, sent pong", groupId, type);
                             } catch (Exception e) {
                                 log.error("BingX WS group {} (type: {}) failed to send pong: {}", groupId, type, e.getMessage());
                             }
                             return;
                         }
+                        Map<String, Object> message = objectMapper.readValue(text, Map.class);
                         // Игнорируем другие текстовые сообщения, так как данные приходят в GZIP формате
                     } catch (Exception e) {
                         log.error("BingX error processing string WebSocket message for group {} (type: {}): {}", groupId, type, text, e);
@@ -150,12 +175,17 @@ public class BingXOrderBookService implements ExchangeOrderBookService {
                 public void onMessage(WebSocket webSocket, ByteString bytes) {
                     try {
                         String text = decompressGzip(bytes);
+                        log.debug("BingX received WebSocket message for group {} (type: {}): {}", groupId, type, text);
                         if (text.contains("Ping")) {
                             log.debug("BingX WS group {} (type: {}) received ping {}, sent pong", groupId, type, text);
                             webSocket.send("Pong");
                             return;
                         }
-                        log.debug("BingX received WebSocket message for group {} (type: {}): {}", groupId, type, text);
+                        if (text.contains("ping")) {
+                            log.debug("BingX WS group {} (type: {}) received ping {}, sent pong", groupId, type, text);
+                            webSocket.send("pong");
+                            return;
+                        }
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
                         if (!message.containsKey("dataType") || !message.containsKey("data")) {
                             log.debug("BingX received non-data message for group {} (type: {}): {}", groupId, type, text);

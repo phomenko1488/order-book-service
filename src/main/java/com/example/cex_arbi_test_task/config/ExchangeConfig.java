@@ -25,6 +25,8 @@ public class ExchangeConfig {
     @Autowired
     private BitrueOrderBookService bitrueService;
     @Autowired
+    private BitMartOrderBookService bitmartService;
+    @Autowired
     private BybitOrderBookService bybitService;
     @Autowired
     private CoinExOrderBookService coinExService;
@@ -65,6 +67,9 @@ public class ExchangeConfig {
                 break;
             case "BITGET":
                 services.put("Bitget", bitgetService);
+                break;
+            case "BITMART":
+                services.put("Bitmart", bitmartService);
                 break;
             case "BITRUE":
                 services.put("Bitrue", bitrueService);
@@ -126,6 +131,9 @@ public class ExchangeConfig {
                 break;
             case "BITGET":
                 map.put("Bitget", 10);
+                break;
+            case "BITMART":
+                map.put("Bitmart", 1);
                 break;
             case "BITRUE":
                 map.put("Bitrue", 25);

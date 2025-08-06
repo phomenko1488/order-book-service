@@ -8,6 +8,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import okhttp3.*;
 import okio.ByteString;
+import org.jetbrains.annotations.NotNull;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.stereotype.Service;
 
@@ -29,7 +30,7 @@ import java.util.zip.GZIPInputStream;
 public class CoinExOrderBookService implements ExchangeOrderBookService {
     private final RedisTemplate<String, Object> redisTemplate;
     private final ObjectMapper objectMapper = new ObjectMapper();
-    private final OkHttpClient okHttpClient =getClient();
+    private final OkHttpClient okHttpClient = getClient();
     private final Map<String, Map<Integer, WebSocket>> webSockets = new ConcurrentHashMap<>();
     private final Map<String, List<String>> activeSymbolsByType = new ConcurrentHashMap<>();
     private final Map<String, OrderBook> localOrderBooks = new ConcurrentHashMap<>();
@@ -40,7 +41,8 @@ public class CoinExOrderBookService implements ExchangeOrderBookService {
     private static final String FUTURES_TYPE = "FUTURES";
     private static final int ORDERBOOK_DEPTH = 10;
     private static final long PING_INTERVAL_SECONDS = 30; // Интервал отправки ping (меньше 60 секунд)
-    private static final long PONG_TIMEOUT_SECONDS = 30; // Таймаут ожидания pong
+    private static final long PONG_TIMEOUT_SECONDS = 60; // Таймаут ожидания pong
+
     public OkHttpClient getClient() {
         // Создаем Dispatcher с увеличенным пулом потоков для множественных WebSocket
 //        ThreadPoolExecutor executor = new ThreadPoolExecutor(
@@ -134,7 +136,6 @@ public class CoinExOrderBookService implements ExchangeOrderBookService {
     }
 
 
-
     /**
      * Запускает WebSocket-соединение для группы символов.
      *
@@ -178,6 +179,11 @@ public class CoinExOrderBookService implements ExchangeOrderBookService {
                     log.info("CoinEx sending subscribe message: {}", subscribeJson);
                     boolean sent = webSocket.send(subscribeJson);
                     log.info("CoinEx subscribe message sent: {}", sent);
+                    try {
+                        sendPing(webSocket, groupId);
+                    } catch (JsonProcessingException e) {
+                        e.printStackTrace();
+                    }
                     webSockets.computeIfAbsent(type, k -> new ConcurrentHashMap<>()).put(groupId, webSocket);
 
                     // Запускаем периодическую отправку ping и проверку pong
@@ -191,12 +197,7 @@ public class CoinExOrderBookService implements ExchangeOrderBookService {
                                 return;
                             }
                             // Отправляем ping
-                            Map<String, Object> pingMessage = new HashMap<>();
-                            pingMessage.put("method", "server.ping");
-                            pingMessage.put("params", new HashMap<>());
-                            pingMessage.put("id", groupId + 1000);
-                            String pingJson = objectMapper.writeValueAsString(pingMessage);
-                            webSocket.send(pingJson);
+                            String pingJson = sendPing(webSocket, groupId);
                             pongReceived = false; // Ожидаем новый pong
                             log.debug("CoinEx sent ping for group {} (type: {}): {}", groupId, type, pingJson);
                         } catch (Exception e) {
@@ -311,6 +312,18 @@ public class CoinExOrderBookService implements ExchangeOrderBookService {
             log.error("CoinEx failed to start WebSocket for group {} (type: {}): {}", groupId, type, e.getMessage());
             reconnect(symbols, type, groupId);
         }
+    }
+
+    @NotNull
+    private String sendPing(WebSocket webSocket, int groupId) throws JsonProcessingException {
+        Map<String, Object> pingMessage = new HashMap<>();
+        pingMessage.put("method", "server.ping");
+        pingMessage.put("params", new HashMap<>());
+        pingMessage.put("id", groupId + 1000);
+        String pingJson = objectMapper.writeValueAsString(pingMessage);
+        webSocket.send(pingJson);
+        log.info("{} group sent ping {}", groupId, pingJson);
+        return pingJson;
     }
 
     /**

@@ -110,7 +110,7 @@ public class BackpackOrderBookService implements ExchangeOrderBookService {
                         log.debug("Backpack received WebSocket message for group {} (type: {}): {}", groupId, type, text);
                         Map<String, Object> message = objectMapper.readValue(text, Map.class);
                         if (text.contains("ping")) {
-                            webSocket.send("{\"op\":\"pong\"}");
+                            webSocket.send("pong");
                             log.debug("Backpack WS group {} (type: {}) received ping, sent pong", groupId, type);
                             return;
                         }
